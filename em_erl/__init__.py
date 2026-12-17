@@ -27,6 +27,12 @@ from .io import (
     load_skeletons,
 )
 from .sampling import sample_cloudvolume_lut
+from .far import (
+    SkeletonDistance,
+    densify_skeleton_points,
+    far_segment_counts,
+    far_segment_counts_volume,
+)
 from .skel import vol_to_skel, cable_length, skel_to_length
 
 __all__ = [
@@ -39,5 +45,7 @@ __all__ = [
     "read_vol", "write_h5", "read_h5", "read_pkl", "write_pkl",
     "normalize_seg_url", "open_seg_cloudvolume", "load_skeletons",
     "sample_cloudvolume_lut",
+    "SkeletonDistance", "densify_skeleton_points",
+    "far_segment_counts", "far_segment_counts_volume",
     "vol_to_skel", "cable_length", "skel_to_length",
 ]

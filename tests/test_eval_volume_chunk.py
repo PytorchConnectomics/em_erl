@@ -189,3 +189,114 @@ def test_config_block_and_overrides_are_normalized(tmp_path):
     assert updated["merge_threshold"] == 25
     assert updated["backend"] == "slurm"
     assert updated["slurm"]["mem"] == "4G"
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
+    from em_erl.far import SkeletonDistance, densify_skeleton_points, far_segment_counts
+
+    cfg, volume = _make_chunk_fixture(tmp_path)
+    cfg = vec.build_config(
+        config_data={"eval_volume_chunk": cfg},
+        overrides=["far_merge_distance=30", "resolution=10,4,4", "merge_threshold=0"],
+    )
+    assert cfg["resolution"] == [10.0, 4.0, 4.0]
+    graph = vec.init_workflow(cfg)
+    vec.run_chunks_local(cfg, num_workers=1)
+    lut, _ = vec.reduce_and_score(cfg, do_reduce=True, do_score=False)
+
+    with pytest.raises(FileNotFoundError):
+        vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+
+    vec.run_chunks_local(cfg, num_workers=num_workers, stage="far")
+    assert vec.wait_for_completion(cfg, stall_timeout=0.05, poll_interval=0.01, stage="far")
+    _, chunk_score = vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+
+    # The chunks tile volume[3:9, 4:12, 5:15].
+    skeleton = SkeletonDistance(
+        densify_skeleton_points(graph, spacing=4.0, coord_resolution=cfg["resolution"])
+    )
+    expected_far = far_segment_counts(
+        volume[3:9, 4:12, 5:15],
+        cfg["resolution"],
+        30.0,
+        skeleton,
+        candidate_ids=np.unique(lut),
+        offset_zyx=(3, 4, 5),
+    )
+    got_far = vec.accumulate_segment_counts(
+        vec.read_segment_counts(vec.partial_far_path(cfg, key))
+        for key in vec.build_chunk_list(cfg)
+    )
+    np.testing.assert_array_equal(got_far[0], expected_far[0])
+    np.testing.assert_array_equal(got_far[1], expected_far[1])
+
+    expected_score = score_graph_with_lut(
+        graph, lut, merge_threshold=0, far_segment_counts=expected_far
+    )
+    np.testing.assert_allclose(chunk_score.skeleton_erl, expected_score.skeleton_erl)
+
+
+def test_far_needs_resolution_and_sbatch_passes_flag(tmp_path):
+    cfg, _ = _make_chunk_fixture(tmp_path)
+    with pytest.raises(ValueError, match="resolution"):
+        vec.build_config(
+            config_data={"eval_volume_chunk": cfg},
+            overrides=["far_merge_distance=3000"],
+        )
+    script = vec.build_sbatch_script(cfg, config_path=tmp_path / "c.yaml", stage="far")
+    assert "--chunk-index $SLURM_ARRAY_TASK_ID --far" in script
+
+
+def test_far_stage_with_soma_mask_matches_monolithic(tmp_path):
+    from em_erl.far import SomaMask, build_gt_target, far_segment_counts
+
+    cfg, volume = _make_chunk_fixture(tmp_path)
+    # coarse soma mask (scale 3,4,5 = one chunk per mask voxel) over the volume
+    mask = np.zeros((3, 3, 3), dtype=np.uint16)
+    mask[2, 2, 2] = 5  # holds gt vertices [6, 8, 10] and [8, 11, 14]
+    mask[1, 1, 1] = 6  # holds gt vertices [3, 4, 5] and [5, 7, 9]
+    mask[2, 0, 0] = 8  # no gt vertex
+    mask_path = tmp_path / "soma.h5"
+    write_h5(str(mask_path), mask)
+    cfg = vec.build_config(
+        config_data={"eval_volume_chunk": cfg},
+        overrides=[
+            "far_merge_distance=2",
+            "resolution=1,1,1",
+            "merge_threshold=0",
+            f"soma_mask={mask_path}",
+            "soma_scale=3,4,5",
+            "soma_min_hits=1",
+        ],
+    )
+    graph = vec.init_workflow(cfg)
+    target = np.load(vec.far_target_path(cfg))
+    # selected from edges sampled every voxel: the edge [6,7,9]-[5,4,10]... may
+    # cross other cells, so compare with the same selection done directly.
+    expected_ids, _ = SomaMask(mask, scale=(3, 4, 5)).select_from_nodes(
+        vec.skeleton_voxel_samples(graph)
+    )
+    np.testing.assert_array_equal(target["soma_ids"], expected_ids)
+    assert {5, 6} <= set(expected_ids.tolist()) and 8 not in expected_ids
+
+    vec.run_chunks_local(cfg, num_workers=1)
+    lut, _ = vec.reduce_and_score(cfg, do_reduce=True, do_score=False)
+    vec.run_chunks_local(cfg, num_workers=2, stage="far")
+    got = vec.accumulate_segment_counts(
+        vec.read_segment_counts(vec.partial_far_path(cfg, key))
+        for key in vec.build_chunk_list(cfg)
+    )
+
+    soma = SomaMask(mask, scale=(3, 4, 5), ids=target["soma_ids"])
+    expected = far_segment_counts(
+        volume[3:9, 4:12, 5:15],
+        (1, 1, 1),
+        2.0,
+        build_gt_target(graph, (1, 1, 1), coord_resolution=(1, 1, 1), soma=soma),
+        candidate_ids=np.unique(lut),
+        offset_zyx=(3, 4, 5),
+        soma=soma,
+    )
+    np.testing.assert_array_equal(got[0], expected[0])
+    np.testing.assert_array_equal(got[1], expected[1])

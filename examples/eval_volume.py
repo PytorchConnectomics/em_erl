@@ -3,6 +3,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import argparse
 
+import numpy as np
+
 from em_erl.io import read_vol, write_pkl
 from em_erl.eval import (
     compute_segment_lut,
@@ -10,6 +12,12 @@ from em_erl.eval import (
     print_skeleton_assignment_zero_stats,
 )
 from em_erl.erl import ERLGraph
+from em_erl.far import (
+    SomaMask,
+    build_gt_target,
+    far_segment_counts_volume,
+    skeleton_voxel_samples,
+)
 
 
 def run_volume_eval(
@@ -23,6 +31,10 @@ def run_volume_eval(
     verbose=False,
     num_workers=1,
     chunk_num=1,
+    far_merge_distance=0,
+    soma_mask_path="",
+    soma_scale=(1, 1, 1),
+    soma_min_hits=100,
 ):
     print("Load data")
     if num_workers > 1:
@@ -60,6 +72,35 @@ def run_volume_eval(
 
     print_skeleton_assignment_zero_stats(node_segment_lut)
 
+    far_counts = None
+    if far_merge_distance > 0:
+        # gt graph coordinates are physical, in the same unit as gt_resolution
+        print(f"Count segment voxels farther than {far_merge_distance} from the gt skeletons")
+        soma = None
+        if soma_mask_path != "":
+            soma = SomaMask(soma_mask_path, scale=soma_scale)
+            samples = skeleton_voxel_samples(gt_graph, coord_resolution=gt_resolution)
+            if gt_zrange != "":
+                samples = samples[(samples[:, 0] >= z_start) & (samples[:, 0] <= z_end)]
+            ids, hits = soma.select_from_nodes(samples, min_hits=soma_min_hits)
+            print(
+                f"cell bodies hit by the gt skeleton (>= {soma_min_hits} voxel samples): "
+                f"{len(ids)} {dict(zip(ids.tolist(), hits.tolist()))}"
+            )
+        skeleton = build_gt_target(gt_graph, gt_resolution, soma=soma)
+        far_counts = far_segment_counts_volume(
+            pred_seg,
+            gt_resolution,
+            far_merge_distance,
+            skeleton,
+            candidate_ids=np.unique(node_segment_lut),
+            chunk_num=chunk_num,
+            zrange=mask_zrange,
+            soma=soma,
+        )
+        n_far = int(np.count_nonzero(far_counts[1] > merge_threshold))
+        print(f"segments with > {merge_threshold} far voxels: {n_far}")
+
     print("Compute erl")
     score = compute_erl_score(
         erl_graph=gt_graph,
@@ -67,6 +108,7 @@ def run_volume_eval(
         mask_segment_id=mask_segment_id,
         merge_threshold=merge_threshold,
         verbose=verbose,
+        far_segment_counts=far_counts,
     )
     score.compute_erl(erl_intervals)
     score.print_erl()
@@ -123,6 +165,42 @@ def parse_args():
         default=0,
     )
     parser.add_argument(
+        "-d",
+        "--far-merge-distance",
+        type=float,
+        help=(
+            "count a segment as a false merge when more than merge-threshold of its "
+            "voxels are farther than this distance from every gt skeleton; same "
+            "physical unit as --gt-resolution (e.g., 3000 for 3um in nm). 0 disables"
+        ),
+        default=0,
+    )
+    parser.add_argument(
+        "--soma-mask",
+        type=str,
+        help=(
+            "cell-body/nucleus instance mask for --far-merge-distance: instances that "
+            "gt nodes fall in join the gt target (inside = near; distance is also "
+            "measured to their surface)"
+        ),
+        default="",
+    )
+    parser.add_argument(
+        "--soma-scale",
+        type=str,
+        help="zyx segmentation voxels per soma-mask voxel, e.g. 4,8,8",
+        default="1,1,1",
+    )
+    parser.add_argument(
+        "--soma-min-hits",
+        type=int,
+        help=(
+            "skeleton samples (edges sampled every voxel) needed inside a soma "
+            "instance to select it"
+        ),
+        default=100,
+    )
+    parser.add_argument(
         "-i",
         "--erl-intervals",
         type=str,
@@ -159,6 +237,7 @@ def parse_args():
     )
     result = parser.parse_args()
     result.gt_resolution = [float(x) for x in result.gt_resolution.split(",")]
+    result.soma_scale = [int(x) for x in result.soma_scale.split(",")]
     result.erl_intervals = (
         [int(x) for x in result.erl_intervals.split(",")]
         if "," in result.erl_intervals
@@ -182,6 +261,10 @@ def main():
         args.verbose,
         args.num_workers,
         args.chunk_num,
+        args.far_merge_distance,
+        args.soma_mask,
+        args.soma_scale,
+        args.soma_min_hits,
     )
     if args.output_path != "":
         write_pkl(args.output_path, erl_score)

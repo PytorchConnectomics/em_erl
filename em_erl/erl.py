@@ -11,6 +11,8 @@ class SkeletonScore:
         self.merged_seg_num = []
         self.merged_mask = []
         self.merged_mask_num = []
+        self.merged_far = []
+        self.merged_far_num = []
         self.correct_seg = []
         self.correct_len = []
 
@@ -25,6 +27,9 @@ class SkeletonScore:
         if len(self.merged_mask) > 0:
             print(f"merged mask seg id: {self.merged_mask}")
             print(f"merged voxel count: {self.merged_mask_num}")
+        if len(self.merged_far) > 0:
+            print(f"merged far-from-gt seg id: {self.merged_far}")
+            print(f"merged skeleton node count: {self.merged_far_num}")
         if len(self.correct_seg) > 0:
             print(f"correct seg id: {self.correct_seg}")
             print(f"count skel length: {self.correct_len}")
@@ -41,6 +46,7 @@ class ERLScore:
             self.skeleton_score = None
             self.merged_seg = {}
             self.merged_mask = []
+            self.merged_far = None
 
     def compute_erl(self, erl_intervals=None):
         """

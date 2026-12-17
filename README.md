@@ -46,6 +46,15 @@ pip install -e ".[h5]"
   - `python examples/eval_volume.py -p <pred.h5> -g <gt_graph.npz> -r 30,30,30 -m <no_merge_mask.h5> -t 30`
   - Small accidental merge contacts below the threshold are tolerated, instead of harshly zeroing the skeleton score for tiny false merges.
 
+- Far-from-GT false merges (`--far-merge-distance`)
+  - `python examples/eval_volume.py -p <pred.h5> -g <gt_graph.npz> -r 30,30,30 -d 3000 -t 50`
+  - Sparse skeleton GT cannot see a merge with an unannotated neurite. A segment that follows a GT neurite stays within about one radius of its skeleton, so its voxels farther than `-d` (same unit as `-r`, e.g. 3000 nm = 3&mu;m) from every GT skeleton belong to something else.
+  - A segment with more than `-t` such voxels is a false merge, judged exactly like a `no-merge` mask voxel: each GT skeleton overlapping it by at least `-t` nodes loses its edges on that segment.
+  - On the example above, `-d 300` without a mask gives the same ERL (1.170&mu;m) as the hand-drawn `no-merge` mask.
+  - Cell bodies are wider than `-d` (soma radius ~5&mu;m). Pass a cell-body or nucleus instance mask with `--soma-mask cb.h5 --soma-scale 4,8,8` (segmentation voxels per mask voxel): the instances the GT skeleton passes through join the GT target. Edges are sampled every voxel before the lookup, because a GT skeleton often spans a soma with one long edge and has no node inside it; an instance needs `--soma-min-hits` samples (default 100) to be selected. On test_50 with `yl_cb_80nm_neuron.h5` (`--soma-scale 4,8,8`) every soma gets 441-4362 samples and the only stray contact gets 1. A voxel inside one is near, and distance is also measured to their surface, so cytoplasm within `-d` of a nucleus mask is covered. Unselected instances stay far, so a merge into an unannotated cell body still counts.
+  - Distances are exact (Euclidean, physical units, to the skeleton sampled every `min(resolution)` along each edge). Needs `scipy` (`pip install -e ".[far]"`).
+  - Chunked volumes: set `far_merge_distance` and `resolution` (and optionally `soma_mask`, `soma_scale`, `soma_min_hits`) in the `eval_volume_chunk` config; `--init-only` writes `far_target.npz` (skeleton plus selected soma surface points) once; then run the LUT stage and `--reduce`, then the same map step with `--far` (local, `--chunk-index` or `--sbatch`), then `--score`. The far stage reads every chunk, including chunks with no skeleton nodes.
+
 ## Parallel evaluation
 For large HDF5/Zarr volumes, run segmentation sampling with multiple worker processes:
 ```
