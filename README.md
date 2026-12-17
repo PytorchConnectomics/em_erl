@@ -46,6 +46,15 @@ pip install -e ".[h5]"
   - `python examples/eval_volume.py -p <pred.h5> -g <gt_graph.npz> -r 30,30,30 -m <no_merge_mask.h5> -t 30`
   - Small accidental merge contacts below the threshold are tolerated, instead of harshly zeroing the skeleton score for tiny false merges.
 
+- Far-from-GT false merges (`--far-merge-distance`)
+  - `python examples/eval_volume.py -p <pred.h5> -g <gt_graph.npz> -r 30,30,30 -d 3000 -t 50`
+  - Sparse skeleton GT cannot see a merge with an unannotated neurite. A segment that follows a GT neurite stays within about one radius of its skeleton, so its voxels farther than `-d` (same unit as `-r`, e.g. 3000 nm = 3&mu;m) from every GT skeleton belong to something else.
+  - A segment with more than `-t` such voxels is a false merge, judged exactly like a `no-merge` mask voxel: each GT skeleton overlapping it by at least `-t` nodes loses its edges on that segment.
+  - On the example above, `-d 300` without a mask gives the same ERL (1.170&mu;m) as the hand-drawn `no-merge` mask.
+  - Pick `-d` above the largest neurite radius you expect: a soma (radius ~5&mu;m) is "far" from its own skeleton at 3&mu;m.
+  - Distances are exact (Euclidean, physical units, to the skeleton sampled every `min(resolution)` along each edge). Needs `scipy` (`pip install -e ".[far]"`).
+  - Chunked volumes: set `far_merge_distance` and `resolution` in the `eval_volume_chunk` config, run the LUT stage and `--reduce`, then the same map step with `--far` (local, `--chunk-index` or `--sbatch`), then `--score`. The far stage reads every chunk, including chunks with no skeleton nodes.
+
 ## Parallel evaluation
 For large HDF5/Zarr volumes, run segmentation sampling with multiple worker processes:
 ```

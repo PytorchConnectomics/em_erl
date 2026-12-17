@@ -12,12 +12,22 @@ import tempfile
 import textwrap
 import time
 
+import numpy as np
+
 from em_erl.io import load_skeletons, read_vol, write_h5
 from em_erl.erl import ERLGraph, skel_to_erlgraph
 from em_erl.eval import (
     combine_segment_lut_tile_zyx,
     compute_segment_lut_tile_zyx,
     score_graph_with_lut,
+)
+from em_erl.far import (
+    SkeletonDistance,
+    accumulate_segment_counts,
+    densify_skeleton_points,
+    far_segment_counts,
+    read_segment_counts,
+    write_segment_counts,
 )
 
 
@@ -108,6 +118,17 @@ def normalize_config(config):
     cfg["dataset"] = cfg.get("dataset", None) or None
     cfg["output_path"] = cfg.get("output_path", "")
     cfg["slurm"] = dict(cfg.get("slurm") or {})
+    # far-from-gt false merges: physical distance and the zyx voxel size of the
+    # segmentation (the workflow graph is in voxel units). 0 disables.
+    cfg["far_merge_distance"] = float(cfg.get("far_merge_distance", 0) or 0)
+    resolution = cfg.get("resolution")
+    if isinstance(resolution, str):
+        resolution = [float(x) for x in resolution.split(",") if x.strip() != ""]
+    cfg["resolution"] = None if resolution is None else [float(x) for x in resolution]
+    if cfg["resolution"] is not None and len(cfg["resolution"]) != 3:
+        raise ValueError(f"resolution must have 3 zyx entries, got {cfg['resolution']!r}")
+    if cfg["far_merge_distance"] > 0 and cfg["resolution"] is None:
+        raise ValueError("far_merge_distance needs resolution (zyx voxel size, same unit)")
     return cfg
 
 
@@ -179,6 +200,20 @@ def partial_lut_path(config, key):
     return lut_output_path_format(config) % tuple(key)
 
 
+def far_output_path_format(config):
+    return str(Path(config["workflow_root"]) / "far" / "%04d_%d_%d.h5")
+
+
+def partial_far_path(config, key):
+    return far_output_path_format(config) % tuple(key)
+
+
+def partial_path(config, key, stage="lut"):
+    if stage == "far":
+        return partial_far_path(config, key)
+    return partial_lut_path(config, key)
+
+
 def expected_partial_lut_paths(config):
     cfg = normalize_config(config)
     return [partial_lut_path(cfg, key) for key in build_chunk_list(cfg)]
@@ -205,6 +240,12 @@ def print_workflow_summary(config, graph=None):
     print(f"graph_npz: {graph_path(cfg)}")
     print(f"partial_lut_format: {lut_output_path_format(cfg)}")
     print(f"combined_lut: {combined_lut_path(cfg)}")
+    if cfg["far_merge_distance"] > 0:
+        print(
+            f"far_merge_distance: {cfg['far_merge_distance']} "
+            f"(resolution zyx {cfg['resolution']})"
+        )
+        print(f"partial_far_format: {far_output_path_format(cfg)}")
 
 
 def init_workflow(config):
@@ -247,6 +288,77 @@ def _chunk_indices_from_range(chunk_range):
     return out
 
 
+def _resolve_chunk(cfg, chunk_index=None, chunk_key=None):
+    if chunk_key is None:
+        if chunk_index is None:
+            env_index = os.environ.get("SLURM_ARRAY_TASK_ID")
+            if env_index is None:
+                raise ValueError("chunk_index is required outside a SLURM array task")
+            chunk_index = int(env_index)
+        chunk_key = chunk_index_to_key(cfg, chunk_index)
+    else:
+        chunk_key = tuple(int(x) for x in chunk_key)
+        chunk_index = chunk_key_to_index(cfg, chunk_key)
+    return chunk_index, chunk_key
+
+
+_FAR_CACHE = {}
+
+
+def _far_inputs(cfg):
+    """Skeleton distance index and candidate segment ids, cached per process."""
+    key = (cfg["workflow_root"], tuple(cfg["resolution"]))
+    if key not in _FAR_CACHE:
+        lut_path = combined_lut_path(cfg)
+        if not os.path.exists(lut_path):
+            raise FileNotFoundError(
+                f"{lut_path} is missing; run the LUT stage and --reduce before --far"
+            )
+        graph = ERLGraph.from_npz(graph_path(cfg))
+        points = densify_skeleton_points(
+            graph,
+            spacing=min(cfg["resolution"]),
+            coord_resolution=cfg["resolution"],
+        )
+        candidates = np.unique(read_vol(lut_path))
+        _FAR_CACHE[key] = (SkeletonDistance(points), candidates[candidates != 0])
+    return _FAR_CACHE[key]
+
+
+def run_far_chunk(config, chunk_index=None, chunk_key=None):
+    """Count far-from-gt voxels per candidate segment in one segmentation chunk.
+
+    Every chunk is read, including chunks without skeleton nodes: a segment that
+    touches a skeleton elsewhere can run into any chunk.
+    """
+    cfg = normalize_config(config)
+    if cfg["far_merge_distance"] <= 0:
+        raise ValueError("--far needs far_merge_distance > 0 in the config")
+    chunk_index, chunk_key = _resolve_chunk(cfg, chunk_index, chunk_key)
+    output_path = partial_far_path(cfg, chunk_key)
+    if os.path.exists(output_path):
+        return output_path
+    skeleton, candidates = _far_inputs(cfg)
+    seg_path = cfg["seg_path_format"] % tuple(chunk_key)
+    print(f"computing far counts: {output_path}")
+    seg = read_vol(seg_path, cfg["dataset"])
+    ids, counts = far_segment_counts(
+        seg,
+        cfg["resolution"],
+        cfg["far_merge_distance"],
+        skeleton,
+        candidate_ids=candidates,
+        offset_zyx=np.array(chunk_key) * np.array(cfg["factor"]),
+        seg_oset=cfg["seg_oset"],
+    )
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path + ".tmp.h5"
+    write_segment_counts(tmp_path, ids, counts)
+    os.replace(tmp_path, output_path)
+    print(f"chunk {chunk_index} key={chunk_key} far segments={len(ids)} output={output_path}")
+    return output_path
+
+
 def run_chunk(config, chunk_index=None, chunk_key=None):
     cfg = normalize_config(config)
     if chunk_key is None:
@@ -278,8 +390,9 @@ def run_chunk(config, chunk_index=None, chunk_key=None):
     return output_path
 
 
-def run_chunk_indices(config, chunk_indices):
-    return [run_chunk(config, chunk_index=index) for index in chunk_indices]
+def run_chunk_indices(config, chunk_indices, stage="lut"):
+    runner = run_far_chunk if stage == "far" else run_chunk
+    return [runner(config, chunk_index=index) for index in chunk_indices]
 
 
 def _set_worker_thread_env():
@@ -288,12 +401,12 @@ def _set_worker_thread_env():
 
 
 def _run_chunk_subset_worker(payload):
-    config, indices = payload
+    config, indices, stage = payload
     _set_worker_thread_env()
-    return run_chunk_indices(config, indices)
+    return run_chunk_indices(config, indices, stage=stage)
 
 
-def run_chunks_local(config, chunk_indices=None, num_workers=1):
+def run_chunks_local(config, chunk_indices=None, num_workers=1, stage="lut"):
     cfg = normalize_config(config)
     chunks = build_chunk_list(cfg)
     if chunk_indices is None:
@@ -304,9 +417,9 @@ def run_chunks_local(config, chunk_indices=None, num_workers=1):
         return []
 
     num_workers = max(1, int(num_workers))
-    print(f"mapping {len(chunk_indices)} chunks with {num_workers} local worker(s)")
+    print(f"mapping {len(chunk_indices)} chunks ({stage}) with {num_workers} local worker(s)")
     if num_workers == 1:
-        return run_chunk_indices(cfg, chunk_indices)
+        return run_chunk_indices(cfg, chunk_indices, stage=stage)
 
     subsets = [
         chunk_indices[i::num_workers]
@@ -315,7 +428,9 @@ def run_chunks_local(config, chunk_indices=None, num_workers=1):
     ]
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(processes=len(subsets)) as pool:
-        nested = pool.map(_run_chunk_subset_worker, [(cfg, subset) for subset in subsets])
+        nested = pool.map(
+            _run_chunk_subset_worker, [(cfg, subset, stage) for subset in subsets]
+        )
     return [path for group in nested for path in group]
 
 
@@ -326,7 +441,7 @@ def _slurm_value(slurm, *keys, default=""):
     return default
 
 
-def build_sbatch_script(config, config_path=None):
+def build_sbatch_script(config, config_path=None, stage="lut"):
     cfg = normalize_config(config)
     n_chunks = len(build_chunk_list(cfg))
     if n_chunks <= 0:
@@ -340,6 +455,7 @@ def build_sbatch_script(config, config_path=None):
     slurm_dir = Path(cfg["workflow_root"]) / "slurm_outputs"
     conda_init = _slurm_value(slurm, "conda_init", default=DEFAULT_CONDA_INIT)
     conda_env = _slurm_value(slurm, "conda_env", default=DEFAULT_CONDA_ENV)
+    far_flag = " --far" if stage == "far" else ""
 
     return textwrap.dedent(
         f"""\
@@ -356,16 +472,16 @@ def build_sbatch_script(config, config_path=None):
         set -euo pipefail
         cd {repo_root}
         source {conda_init} {conda_env}
-        python -u examples/eval_volume_chunk.py --config {abs_config} --chunk-index $SLURM_ARRAY_TASK_ID
+        python -u examples/eval_volume_chunk.py --config {abs_config} --chunk-index $SLURM_ARRAY_TASK_ID{far_flag}
         """
     )
 
 
-def submit_sbatch(config, config_path=None):
+def submit_sbatch(config, config_path=None, stage="lut"):
     cfg = normalize_config(config)
     slurm_dir = Path(cfg["workflow_root"]) / "slurm_outputs"
     slurm_dir.mkdir(parents=True, exist_ok=True)
-    script = build_sbatch_script(cfg, config_path=config_path)
+    script = build_sbatch_script(cfg, config_path=config_path, stage=stage)
     with tempfile.NamedTemporaryFile("w", suffix=".sbatch", delete=False) as handle:
         handle.write(script)
         script_path = handle.name
@@ -384,17 +500,18 @@ def submit_sbatch(config, config_path=None):
     print(
         "monitor: "
         f"python examples/eval_volume_chunk.py --config {monitor_config} --wait"
+        + (" --far" if stage == "far" else "")
     )
     return result
 
 
-def _missing_chunks(config, chunks=None):
+def _missing_chunks(config, chunks=None, stage="lut"):
     cfg = normalize_config(config)
     if chunks is None:
         chunks = build_chunk_list(cfg)
     missing = []
     for index, key in enumerate(chunks):
-        path = partial_lut_path(cfg, key)
+        path = partial_path(cfg, key, stage)
         if not os.path.exists(path):
             missing.append((index, key, path))
     return missing
@@ -414,6 +531,7 @@ def wait_for_completion(
     wait_timeout=0,
     stall_timeout=600,
     poll_interval=10,
+    stage="lut",
 ):
     cfg = normalize_config(config)
     chunks = build_chunk_list(cfg)
@@ -431,7 +549,7 @@ def wait_for_completion(
     last_print = 0.0
 
     while True:
-        missing = _missing_chunks(cfg, chunks)
+        missing = _missing_chunks(cfg, chunks, stage=stage)
         done = total - len(missing)
         now = time.monotonic()
         if done != last_done:
@@ -444,7 +562,7 @@ def wait_for_completion(
             last_print = now
 
         if done == total:
-            print("all partial LUTs present")
+            print(f"all partial {stage} files present")
             return True
 
         if wait_timeout > 0 and now - started >= wait_timeout:
@@ -485,12 +603,33 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
         if lut is None:
             lut = read_vol(combined_lut_path(cfg))
         graph = ERLGraph.from_npz(graph_path(cfg))
+        far_counts = None
+        if cfg["far_merge_distance"] > 0:
+            missing = _missing_chunks(cfg, stage="far")
+            if missing:
+                raise FileNotFoundError(
+                    _format_missing_message(
+                        "far counts incomplete; run --far first",
+                        missing,
+                        len(build_chunk_list(cfg)),
+                    )
+                )
+            far_counts = accumulate_segment_counts(
+                read_segment_counts(partial_far_path(cfg, key))
+                for key in build_chunk_list(cfg)
+            )
+            n_far = int(np.count_nonzero(far_counts[1] > cfg["merge_threshold"]))
+            print(
+                f"far_merge_distance={cfg['far_merge_distance']}: "
+                f"{n_far} segments with > {cfg['merge_threshold']} far voxels"
+            )
         score = score_graph_with_lut(
             graph,
             lut,
             merge_threshold=cfg["merge_threshold"],
             output_path=cfg["output_path"],
             lut_source=combined_lut_path(cfg),
+            far_segment_counts=far_counts,
         )
     return lut, score
 
@@ -511,6 +650,14 @@ def build_parser():
     parser.add_argument("--stall-timeout", type=float, default=600, help="seconds without progress before failing")
     parser.add_argument("--poll-interval", type=float, default=10, help="seconds between wait progress polls")
     parser.add_argument("--reduce", action="store_true", help="combine all partial LUTs")
+    parser.add_argument(
+        "--far",
+        action="store_true",
+        help=(
+            "map/wait the far-from-gt stage instead of the LUT stage "
+            "(needs far_merge_distance, resolution and a reduced LUT)"
+        ),
+    )
     parser.add_argument("--score", action="store_true", help="score ERL from gt_graph.npz and seg_lut_all.h5")
     parser.add_argument("overrides", nargs="*", help="config overrides as key=value")
     return parser
@@ -533,8 +680,10 @@ def main(argv=None):
             init_workflow(cfg)
             return 0
 
+        stage = "far" if args.far else "lut"
+
         if args.sbatch:
-            submit_sbatch(cfg, config_path=args.config)
+            submit_sbatch(cfg, config_path=args.config, stage=stage)
             return 0
 
         explicit_chunk_indices = []
@@ -553,13 +702,13 @@ def main(argv=None):
             explicit_chunk_indices.append(int(os.environ["SLURM_ARRAY_TASK_ID"]))
 
         if explicit_chunk_indices:
-            run_chunk_indices(cfg, explicit_chunk_indices)
+            run_chunk_indices(cfg, explicit_chunk_indices, stage=stage)
             if not any([args.wait, args.reduce, args.score]):
                 return 0
 
         if args.parallel is not None or args.local:
             workers = args.parallel if args.parallel is not None else cfg["num_workers"]
-            run_chunks_local(cfg, num_workers=workers)
+            run_chunks_local(cfg, num_workers=workers, stage=stage)
             if not any([args.wait, args.reduce, args.score]):
                 return 0
 
@@ -569,6 +718,7 @@ def main(argv=None):
                 wait_timeout=args.wait_timeout,
                 stall_timeout=args.stall_timeout,
                 poll_interval=args.poll_interval,
+                stage=stage,
             )
 
         if args.reduce or args.score:
@@ -576,9 +726,9 @@ def main(argv=None):
             return 0
 
         if backend == "slurm":
-            submit_sbatch(cfg, config_path=args.config)
+            submit_sbatch(cfg, config_path=args.config, stage=stage)
         elif backend == "multiprocess":
-            run_chunks_local(cfg, num_workers=cfg["num_workers"])
+            run_chunks_local(cfg, num_workers=cfg["num_workers"], stage=stage)
         else:
             raise ValueError(f"Unknown backend {backend!r}")
         return 0

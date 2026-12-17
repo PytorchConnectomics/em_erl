@@ -3,6 +3,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import argparse
 
+import numpy as np
+
 from em_erl.io import read_vol, write_pkl
 from em_erl.eval import (
     compute_segment_lut,
@@ -10,6 +12,11 @@ from em_erl.eval import (
     print_skeleton_assignment_zero_stats,
 )
 from em_erl.erl import ERLGraph
+from em_erl.far import (
+    SkeletonDistance,
+    densify_skeleton_points,
+    far_segment_counts_volume,
+)
 
 
 def run_volume_eval(
@@ -23,6 +30,7 @@ def run_volume_eval(
     verbose=False,
     num_workers=1,
     chunk_num=1,
+    far_merge_distance=0,
 ):
     print("Load data")
     if num_workers > 1:
@@ -60,6 +68,25 @@ def run_volume_eval(
 
     print_skeleton_assignment_zero_stats(node_segment_lut)
 
+    far_counts = None
+    if far_merge_distance > 0:
+        # gt graph coordinates are physical, in the same unit as gt_resolution
+        print(f"Count segment voxels farther than {far_merge_distance} from the gt skeletons")
+        skeleton = SkeletonDistance(
+            densify_skeleton_points(gt_graph, spacing=min(gt_resolution))
+        )
+        far_counts = far_segment_counts_volume(
+            pred_seg,
+            gt_resolution,
+            far_merge_distance,
+            skeleton,
+            candidate_ids=np.unique(node_segment_lut),
+            chunk_num=chunk_num,
+            zrange=mask_zrange,
+        )
+        n_far = int(np.count_nonzero(far_counts[1] > merge_threshold))
+        print(f"segments with > {merge_threshold} far voxels: {n_far}")
+
     print("Compute erl")
     score = compute_erl_score(
         erl_graph=gt_graph,
@@ -67,6 +94,7 @@ def run_volume_eval(
         mask_segment_id=mask_segment_id,
         merge_threshold=merge_threshold,
         verbose=verbose,
+        far_segment_counts=far_counts,
     )
     score.compute_erl(erl_intervals)
     score.print_erl()
@@ -120,6 +148,17 @@ def parse_args():
         "--merge-threshold",
         type=int,
         help="number of false merge voxels to classify a gt skel to have the false merge error",
+        default=0,
+    )
+    parser.add_argument(
+        "-d",
+        "--far-merge-distance",
+        type=float,
+        help=(
+            "count a segment as a false merge when more than merge-threshold of its "
+            "voxels are farther than this distance from every gt skeleton; same "
+            "physical unit as --gt-resolution (e.g., 3000 for 3um in nm). 0 disables"
+        ),
         default=0,
     )
     parser.add_argument(
@@ -182,6 +221,7 @@ def main():
         args.verbose,
         args.num_workers,
         args.chunk_num,
+        args.far_merge_distance,
     )
     if args.output_path != "":
         write_pkl(args.output_path, erl_score)

@@ -21,7 +21,8 @@ def setup_package():
             "zarr": ["zarr"],
             "cloud": ["cloud-volume"],
             "skel": ["kimimaro"],
-            "all": ["h5py", "zarr", "cloud-volume", "kimimaro"],
+            "far": ["scipy"],
+            "all": ["h5py", "zarr", "cloud-volume", "kimimaro", "scipy"],
         },
         packages=find_packages(),
     )
