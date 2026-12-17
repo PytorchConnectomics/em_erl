@@ -12,7 +12,12 @@ from em_erl.eval import (
     print_skeleton_assignment_zero_stats,
 )
 from em_erl.erl import ERLGraph
-from em_erl.far import SomaMask, build_gt_target, far_segment_counts_volume
+from em_erl.far import (
+    SomaMask,
+    build_gt_target,
+    far_segment_counts_volume,
+    skeleton_voxel_samples,
+)
 
 
 def run_volume_eval(
@@ -29,7 +34,7 @@ def run_volume_eval(
     far_merge_distance=0,
     soma_mask_path="",
     soma_scale=(1, 1, 1),
-    soma_min_hits=1,
+    soma_min_hits=100,
 ):
     print("Load data")
     if num_workers > 1:
@@ -74,9 +79,14 @@ def run_volume_eval(
         soma = None
         if soma_mask_path != "":
             soma = SomaMask(soma_mask_path, scale=soma_scale)
-            used = node_position if gt_zrange == "" else node_position[~ignore_id]
-            ids, hits = soma.select_from_nodes(used, min_hits=soma_min_hits)
-            print(f"cell bodies hit by gt nodes (>= {soma_min_hits}): {len(ids)} {ids.tolist()}")
+            samples = skeleton_voxel_samples(gt_graph, coord_resolution=gt_resolution)
+            if gt_zrange != "":
+                samples = samples[(samples[:, 0] >= z_start) & (samples[:, 0] <= z_end)]
+            ids, hits = soma.select_from_nodes(samples, min_hits=soma_min_hits)
+            print(
+                f"cell bodies hit by the gt skeleton (>= {soma_min_hits} voxel samples): "
+                f"{len(ids)} {dict(zip(ids.tolist(), hits.tolist()))}"
+            )
         skeleton = build_gt_target(gt_graph, gt_resolution, soma=soma)
         far_counts = far_segment_counts_volume(
             pred_seg,
@@ -184,8 +194,11 @@ def parse_args():
     parser.add_argument(
         "--soma-min-hits",
         type=int,
-        help="gt nodes needed inside a soma instance to select it",
-        default=1,
+        help=(
+            "skeleton samples (edges sampled every voxel) needed inside a soma "
+            "instance to select it"
+        ),
+        default=100,
     )
     parser.add_argument(
         "-i",

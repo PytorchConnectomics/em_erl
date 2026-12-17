@@ -68,6 +68,22 @@ def densify_skeleton_points(graph, spacing, coord_resolution=None):
     return np.vstack([coords, extra])
 
 
+def skeleton_voxel_samples(graph, coord_resolution=None):
+    """GT skeleton points in segmentation voxels, edges sampled at most 1 voxel apart.
+
+    Long edges matter: a GT skeleton often spans a soma with one edge and has no
+    node inside it, so cell bodies are found from these samples, not the nodes.
+
+    :param coord_resolution: zyx voxel size when ``graph`` coordinates are
+        physical (``None`` when they are already voxels).
+    """
+    inv = None
+    if coord_resolution is not None:
+        inv = 1.0 / np.asarray(coord_resolution, dtype=np.float64)
+    points = densify_skeleton_points(graph, spacing=1.0, coord_resolution=inv)
+    return np.floor(points).astype(np.int64)
+
+
 class SkeletonDistance:
     """Nearest-skeleton distance queries in physical units."""
 
@@ -128,7 +144,11 @@ class SomaMask:
             self._source = None
 
     def select_from_nodes(self, node_zyx, min_hits=1, slab=64):
-        """Use the instances containing at least ``min_hits`` GT nodes (seg voxels)."""
+        """Use the instances holding at least ``min_hits`` of ``node_zyx`` (seg voxels).
+
+        Pass ``skeleton_voxel_samples(graph)`` rather than the bare nodes, so a soma
+        crossed by one long edge is found.
+        """
         node = np.asarray(node_zyx, dtype=np.int64).reshape(-1, 3)
         coarse = node // self.scale
         shape = np.asarray(self.shape)

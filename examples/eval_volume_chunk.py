@@ -28,6 +28,7 @@ from em_erl.far import (
     densify_skeleton_points,
     far_segment_counts,
     read_segment_counts,
+    skeleton_voxel_samples,
     write_segment_counts,
 )
 
@@ -134,7 +135,7 @@ def normalize_config(config):
     cfg["soma_mask"] = cfg.get("soma_mask", "") or ""
     cfg["soma_dataset"] = cfg.get("soma_dataset", None) or None
     cfg["soma_scale"] = parse_factor(cfg.get("soma_scale", [1, 1, 1]))
-    cfg["soma_min_hits"] = int(cfg.get("soma_min_hits", 1))
+    cfg["soma_min_hits"] = int(cfg.get("soma_min_hits", 100))
     return cfg
 
 
@@ -339,20 +340,26 @@ def build_far_target(cfg, graph=None):
     if soma is not None:
         try:
             soma_ids, soma_hits = soma.select_from_nodes(
-                graph.get_nodes_position(None), min_hits=cfg["soma_min_hits"]
+                skeleton_voxel_samples(graph), min_hits=cfg["soma_min_hits"]
             )
             surface = soma.surface_points(cfg["resolution"])
         finally:
             soma.close()
         print(
-            f"soma: {len(soma_ids)} instances hit by gt nodes "
-            f"(>= {cfg['soma_min_hits']}): {soma_ids.tolist()}; "
+            f"soma: {len(soma_ids)} instances hit by the gt skeleton "
+            f"(>= {cfg['soma_min_hits']} voxel samples): "
+            f"{dict(zip(soma_ids.tolist(), soma_hits.tolist()))}; "
             f"{len(surface)} surface points"
         )
         points = np.vstack([points, surface])
     path = far_target_path(cfg)
     tmp = path + ".tmp.npz"
     np.savez(tmp, points=points, soma_ids=soma_ids, soma_hits=soma_hits)
+    if soma is not None:
+        with open(str(Path(cfg["workflow_root"]) / "far_soma_ids.txt"), "w") as handle:
+            handle.write("# soma_id\tskeleton_voxel_samples\n")
+            for sid, hit in zip(soma_ids.tolist(), soma_hits.tolist()):
+                handle.write(f"{sid}\t{hit}\n")
     os.replace(tmp, path)
     print(f"wrote far target: {path} ({len(points)} points)")
     return path

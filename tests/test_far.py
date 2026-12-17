@@ -196,6 +196,7 @@ def test_soma_selection_surface_and_inside():
     assert hits[0] == sum(abs(x // 2 - 8) <= 5 for x in range(16, 47))
     assert SomaMask(mask, (2, 2, 2)).select_from_nodes(graph.get_nodes_position(None), min_hits=100)[0].size == 0
 
+
     surf = soma.surface_points((1, 1, 1))
     sel = mask == 7
     pad = np.pad(sel, 1)
@@ -249,3 +250,27 @@ def test_soma_counts_match_across_slabs():
     whole = far_segment_counts(seg, (1, 1, 1), 3.0, target, soma=soma)
     slabs = far_segment_counts_volume(seg, (1, 1, 1), 3.0, target, chunk_num=5, soma=soma)
     np.testing.assert_array_equal(whole[1], slabs[1])
+
+
+def test_long_edge_through_a_soma_is_found_by_voxel_samples():
+    from em_erl.far import SomaMask, skeleton_voxel_samples
+
+    mask = np.zeros((4, 4, 10), dtype=np.uint16)
+    mask[1:3, 1:3, 3:7] = 4  # a soma between the two nodes, holding neither
+    vertices = np.array([[2, 2, 0], [2, 2, 19]])  # seg voxels, scale (1, 1, 2)
+    graph = skel_to_erlgraph({"0": SimpleNamespace(vertices=vertices, edges=np.array([[0, 1]]))})
+    soma = SomaMask(mask, scale=(1, 1, 2))
+    assert soma.select_from_nodes(graph.get_nodes_position(None))[0].size == 0
+    samples = skeleton_voxel_samples(graph)
+    assert np.max(np.abs(np.diff(samples[np.argsort(samples[:, 2]), 2]))) <= 1
+    ids, hits = soma.select_from_nodes(samples, min_hits=5)
+    np.testing.assert_array_equal(ids, [4])
+    assert hits[0] == 8  # x = 6..13
+
+    physical = skel_to_erlgraph(
+        {"0": SimpleNamespace(vertices=vertices * np.array([20, 9, 9]), edges=np.array([[0, 1]]))}
+    )
+    np.testing.assert_array_equal(
+        np.unique(skeleton_voxel_samples(physical, coord_resolution=(20, 9, 9)), axis=0),
+        np.unique(samples, axis=0),
+    )
