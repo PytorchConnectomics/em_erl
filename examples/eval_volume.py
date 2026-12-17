@@ -12,11 +12,7 @@ from em_erl.eval import (
     print_skeleton_assignment_zero_stats,
 )
 from em_erl.erl import ERLGraph
-from em_erl.far import (
-    SkeletonDistance,
-    densify_skeleton_points,
-    far_segment_counts_volume,
-)
+from em_erl.far import SomaMask, build_gt_target, far_segment_counts_volume
 
 
 def run_volume_eval(
@@ -31,6 +27,9 @@ def run_volume_eval(
     num_workers=1,
     chunk_num=1,
     far_merge_distance=0,
+    soma_mask_path="",
+    soma_scale=(1, 1, 1),
+    soma_min_hits=1,
 ):
     print("Load data")
     if num_workers > 1:
@@ -72,9 +71,13 @@ def run_volume_eval(
     if far_merge_distance > 0:
         # gt graph coordinates are physical, in the same unit as gt_resolution
         print(f"Count segment voxels farther than {far_merge_distance} from the gt skeletons")
-        skeleton = SkeletonDistance(
-            densify_skeleton_points(gt_graph, spacing=min(gt_resolution))
-        )
+        soma = None
+        if soma_mask_path != "":
+            soma = SomaMask(soma_mask_path, scale=soma_scale)
+            used = node_position if gt_zrange == "" else node_position[~ignore_id]
+            ids, hits = soma.select_from_nodes(used, min_hits=soma_min_hits)
+            print(f"cell bodies hit by gt nodes (>= {soma_min_hits}): {len(ids)} {ids.tolist()}")
+        skeleton = build_gt_target(gt_graph, gt_resolution, soma=soma)
         far_counts = far_segment_counts_volume(
             pred_seg,
             gt_resolution,
@@ -83,6 +86,7 @@ def run_volume_eval(
             candidate_ids=np.unique(node_segment_lut),
             chunk_num=chunk_num,
             zrange=mask_zrange,
+            soma=soma,
         )
         n_far = int(np.count_nonzero(far_counts[1] > merge_threshold))
         print(f"segments with > {merge_threshold} far voxels: {n_far}")
@@ -162,6 +166,28 @@ def parse_args():
         default=0,
     )
     parser.add_argument(
+        "--soma-mask",
+        type=str,
+        help=(
+            "cell-body/nucleus instance mask for --far-merge-distance: instances that "
+            "gt nodes fall in join the gt target (inside = near; distance is also "
+            "measured to their surface)"
+        ),
+        default="",
+    )
+    parser.add_argument(
+        "--soma-scale",
+        type=str,
+        help="zyx segmentation voxels per soma-mask voxel, e.g. 4,8,8",
+        default="1,1,1",
+    )
+    parser.add_argument(
+        "--soma-min-hits",
+        type=int,
+        help="gt nodes needed inside a soma instance to select it",
+        default=1,
+    )
+    parser.add_argument(
         "-i",
         "--erl-intervals",
         type=str,
@@ -198,6 +224,7 @@ def parse_args():
     )
     result = parser.parse_args()
     result.gt_resolution = [float(x) for x in result.gt_resolution.split(",")]
+    result.soma_scale = [int(x) for x in result.soma_scale.split(",")]
     result.erl_intervals = (
         [int(x) for x in result.erl_intervals.split(",")]
         if "," in result.erl_intervals
@@ -222,6 +249,9 @@ def main():
         args.num_workers,
         args.chunk_num,
         args.far_merge_distance,
+        args.soma_mask,
+        args.soma_scale,
+        args.soma_min_hits,
     )
     if args.output_path != "":
         write_pkl(args.output_path, erl_score)

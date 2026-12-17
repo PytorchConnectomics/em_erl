@@ -11,6 +11,14 @@ and are judged exactly like no-merge mask voxels: a segment with more than
 ``merge_threshold`` far voxels is a false merge, and every GT skeleton that
 overlaps it by at least ``merge_threshold`` nodes loses the edges on it.
 
+Cell bodies: a soma is wider than the distance cut, so its voxels would count as
+far from its own skeleton. ``SomaMask`` takes a (possibly coarser) cell-body or
+nucleus instance mask; the instances the GT skeleton nodes fall in become part
+of the GT target. A voxel is near when it lies inside one of those instances or
+within ``distance`` of the skeleton or of an instance surface, so the cytoplasm
+around a nucleus mask is covered too. Instances no GT node touches stay far, so
+a merge into an unannotated cell body still counts.
+
 Distances are exact (point-to-densified-skeleton, Euclidean in physical units):
 a coarse block test settles blocks that are wholly near or wholly far, and the
 remaining voxels are queried one by one.
@@ -83,6 +91,146 @@ class SkeletonDistance:
         return d <= distance
 
 
+class SomaMask:
+    """Cell-body instance mask used as part of the GT target.
+
+    :param volume: zyx instance (or binary) mask: an array or an HDF5/Zarr path.
+    :param scale: zyx segmentation voxels per mask voxel (e.g. ``(4, 8, 8)`` for
+        an 80 nm mask over a 20x9x9 nm segmentation); mask voxel ``m`` covers
+        segmentation voxels ``m * scale`` to ``m * scale + scale - 1``.
+    :param ids: instance ids to use; ``None`` until ``select_from_nodes`` is called.
+    """
+
+    def __init__(self, volume, scale=(1, 1, 1), ids=None, dataset=None):
+        self.volume = volume
+        self.dataset = dataset
+        self.scale = np.asarray(scale, dtype=np.int64).reshape(3)
+        if np.any(self.scale <= 0):
+            raise ValueError(f"scale entries must be positive, got {scale}")
+        self.ids = None if ids is None else np.unique(np.asarray(ids)).astype(np.int64)
+        self.hits = None
+        self._source = None
+
+    def _open(self):
+        if self._source is None:
+            from .sampling import open_volume_source
+
+            self._source = open_volume_source(self.volume, dataset=self.dataset)
+        return self._source
+
+    @property
+    def shape(self):
+        return tuple(int(x) for x in self._open().shape)
+
+    def close(self):
+        if self._source is not None:
+            self._source.close()
+            self._source = None
+
+    def select_from_nodes(self, node_zyx, min_hits=1, slab=64):
+        """Use the instances containing at least ``min_hits`` GT nodes (seg voxels)."""
+        node = np.asarray(node_zyx, dtype=np.int64).reshape(-1, 3)
+        coarse = node // self.scale
+        shape = np.asarray(self.shape)
+        inside = np.all((coarse >= 0) & (coarse < shape), axis=1)
+        coarse = coarse[inside]
+        labels = np.zeros(len(coarse), dtype=np.int64)
+        if len(coarse) > 0:
+            source = self._open()
+            order = np.argsort(coarse[:, 0], kind="stable")
+            zs = coarse[order, 0]
+            for z0 in range(int(zs[0]), int(zs[-1]) + 1, slab):
+                lo = int(np.searchsorted(zs, z0))
+                hi = int(np.searchsorted(zs, z0 + slab))
+                if hi <= lo:
+                    continue
+                sel = order[lo:hi]
+                block = source.read_slab(z0, min(z0 + slab, int(shape[0])))
+                labels[sel] = block[coarse[sel, 0] - z0, coarse[sel, 1], coarse[sel, 2]]
+        ids, hits = np.unique(labels[labels != 0], return_counts=True)
+        keep = hits >= int(min_hits)
+        self.ids, self.hits = ids[keep], hits[keep]
+        return self.ids, self.hits
+
+    def _require_ids(self):
+        if self.ids is None:
+            raise ValueError("SomaMask has no ids; pass ids or call select_from_nodes")
+
+    def surface_points(self, resolution, slab=64):
+        """Physical zyx centers of the selected instances' surface voxels.
+
+        A surface voxel is a selected voxel with a 6-neighbor outside the selection.
+        """
+        self._require_ids()
+        res = np.asarray(resolution, dtype=np.float64).reshape(1, 3)
+        if self.ids.size == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        source = self._open()
+        total_z = int(source.shape[0])
+        points = []
+        for z0 in range(0, total_z, slab):
+            z1 = min(total_z, z0 + slab)
+            lo, hi = max(0, z0 - 1), min(total_z, z1 + 1)
+            sel = np.isin(source.read_slab(lo, hi), self.ids)
+            if not np.any(sel):
+                continue
+            pad = np.pad(sel, 1, constant_values=False)
+            core = pad[1:-1, 1:-1, 1:-1]
+            interior = (
+                core
+                & pad[:-2, 1:-1, 1:-1] & pad[2:, 1:-1, 1:-1]
+                & pad[1:-1, :-2, 1:-1] & pad[1:-1, 2:, 1:-1]
+                & pad[1:-1, 1:-1, :-2] & pad[1:-1, 1:-1, 2:]
+            )
+            surface = core & ~interior
+            surface = surface[z0 - lo : z0 - lo + (z1 - z0)]
+            idx = np.argwhere(surface)
+            if len(idx) > 0:
+                idx[:, 0] += z0
+                points.append(idx)
+        if not points:
+            return np.zeros((0, 3), dtype=np.float64)
+        idx = np.vstack(points)
+        return (idx * self.scale + (self.scale - 1) / 2.0) * res
+
+    def inside(self, vox_zyx):
+        """Boolean: segmentation voxel (global zyx) lies in a selected instance."""
+        self._require_ids()
+        vox = np.asarray(vox_zyx, dtype=np.int64).reshape(-1, 3)
+        out = np.zeros(len(vox), dtype=bool)
+        if len(vox) == 0 or self.ids.size == 0:
+            return out
+        coarse = vox // self.scale
+        shape = np.asarray(self.shape)
+        valid = np.all((coarse >= 0) & (coarse < shape), axis=1)
+        if not np.any(valid):
+            return out
+        c = coarse[valid]
+        lo = c.min(axis=0)
+        hi = c.max(axis=0) + 1
+        block = self._open().read_slab(int(lo[0]), int(hi[0]))[
+            :, lo[1] : hi[1], lo[2] : hi[2]
+        ]
+        sel = np.isin(block, self.ids)
+        c = c - lo
+        out[valid] = sel[c[:, 0], c[:, 1], c[:, 2]]
+        return out
+
+
+def build_gt_target(graph, resolution, coord_resolution=None, soma=None, spacing=None):
+    """``SkeletonDistance`` over GT skeleton points plus selected soma surfaces.
+
+    :param resolution: zyx segmentation voxel size (physical units).
+    :param coord_resolution: as in ``densify_skeleton_points``.
+    :param soma: optional ``SomaMask`` with ids selected.
+    """
+    spacing = float(min(resolution)) if spacing is None else float(spacing)
+    points = densify_skeleton_points(graph, spacing=spacing, coord_resolution=coord_resolution)
+    if soma is not None:
+        points = np.vstack([points, soma.surface_points(resolution)])
+    return SkeletonDistance(points)
+
+
 def default_block_size(resolution, distance):
     """Block edge (voxels) for the coarse test: about an eighth of ``distance``."""
     res = np.asarray(resolution, dtype=np.float64)
@@ -98,6 +246,7 @@ def far_segment_counts(
     offset_zyx=(0, 0, 0),
     seg_oset=0,
     block_size=None,
+    soma=None,
 ):
     """Count, per segment, voxels farther than ``distance`` from every GT skeleton.
 
@@ -111,6 +260,8 @@ def far_segment_counts(
     :param offset_zyx: voxel offset of ``seg`` in the full volume.
     :param seg_oset: scalar added to non-zero segment ids, as in the LUT tiles.
     :param block_size: zyx voxels per coarse block; default ``default_block_size``.
+    :param soma: optional ``SomaMask``; voxels inside its selected instances are
+        never far. Its surfaces must already be in ``skeleton`` (``build_gt_target``).
     :return: ``(ids, counts)`` sorted by id; segment 0 is never counted.
     """
     seg = np.asarray(seg)
@@ -166,6 +317,11 @@ def far_segment_counts(
             coords = (coords + offset) * res
             far[ambiguous] = ~skeleton.within(coords, distance)
 
+    if soma is not None and np.any(far):
+        far_idx = np.flatnonzero(far)
+        vox = np.stack(np.unravel_index(flat[far_idx], seg.shape), axis=1) + offset
+        far[far_idx[soma.inside(vox)]] = False
+
     far_ids = ids[far]
     if far_ids.size == 0:
         return empty
@@ -201,6 +357,7 @@ def far_segment_counts_volume(
     zrange=None,
     segment_dataset=None,
     block_size=None,
+    soma=None,
 ):
     """``far_segment_counts`` over a whole volume, read in ``chunk_num`` z slabs.
 
@@ -227,6 +384,7 @@ def far_segment_counts_volume(
                     candidate_ids=candidate_ids,
                     offset_zyx=(z0, 0, 0),
                     block_size=block_size,
+                    soma=soma,
                 )
             )
     return accumulate_segment_counts(parts)

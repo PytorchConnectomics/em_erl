@@ -164,3 +164,88 @@ def test_far_segments_only_affect_skeletons_on_them():
     far = (np.array([99], dtype=np.uint64), np.array([1000]))
     score = compute_erl_score(graph, lut, None, merge_threshold=0, far_segment_counts=far)
     assert score.skeleton_erl[0] == pytest.approx(graph.skeleton_len[0])
+
+
+def _soma_case():
+    """Skeleton ends in a big cell body; a second, unannotated cell body nearby."""
+    from em_erl.far import SomaMask  # noqa: F401
+
+    shape = (24, 48, 48)  # seg voxels, resolution 1
+    mask = np.zeros((12, 24, 24), dtype=np.uint16)  # scale 2
+    zz, yy, xx = np.indices(mask.shape)
+    mask[(zz - 6) ** 2 + (yy - 8) ** 2 + (xx - 8) ** 2 <= 25] = 7  # radius 10 seg voxels
+    mask[(zz - 6) ** 2 + (yy - 18) ** 2 + (xx - 18) ** 2 <= 9] = 9  # unannotated
+    seg = np.zeros(shape, dtype=np.uint32)
+    seg[np.kron(mask == 7, np.ones((2, 2, 2), dtype=bool))] = 1
+    seg[np.kron(mask == 9, np.ones((2, 2, 2), dtype=bool))] = 1  # merged into segment 1
+    # skeleton: from the soma center out along x
+    vertices = np.array([[12, 16, x] for x in range(16, 47)])
+    edges = np.stack([np.arange(len(vertices) - 1), np.arange(1, len(vertices))], axis=1)
+    graph = skel_to_erlgraph({"0": SimpleNamespace(vertices=vertices, edges=edges)})
+    return seg, mask, graph
+
+
+def test_soma_selection_surface_and_inside():
+    from em_erl.far import SomaMask
+
+    seg, mask, graph = _soma_case()
+    soma = SomaMask(mask, scale=(2, 2, 2))
+    ids, hits = soma.select_from_nodes(graph.get_nodes_position(None))
+    np.testing.assert_array_equal(ids, [7])
+    # node (12, 16, x) -> mask (6, 8, x // 2), inside while |x // 2 - 8| <= 5
+    assert hits[0] == sum(abs(x // 2 - 8) <= 5 for x in range(16, 47))
+    assert SomaMask(mask, (2, 2, 2)).select_from_nodes(graph.get_nodes_position(None), min_hits=100)[0].size == 0
+
+    surf = soma.surface_points((1, 1, 1))
+    sel = mask == 7
+    pad = np.pad(sel, 1)
+    interior = sel.copy()
+    for ax in range(3):
+        for d in (-1, 1):
+            interior &= np.roll(pad, d, axis=ax)[1:-1, 1:-1, 1:-1]
+    assert len(surf) == int(np.sum(sel & ~interior))
+    # centers of 2x2x2 seg blocks
+    np.testing.assert_allclose(surf % 2, 0.5)
+
+    assert soma.inside([[12, 16, 16]])[0]
+    assert not soma.inside([[12, 36, 36]])[0]
+
+
+@pytest.mark.parametrize("block_size", [None, (1, 1, 1), (3, 4, 5)])
+def test_soma_joins_the_gt_target(block_size):
+    from em_erl.far import SomaMask, build_gt_target
+
+    seg, mask, graph = _soma_case()
+    res = (1.0, 1.0, 1.0)
+    distance = 3.0
+    no_soma = far_segment_counts(seg, res, distance, build_gt_target(graph, res), block_size=block_size)
+
+    soma = SomaMask(mask, scale=(2, 2, 2))
+    soma.select_from_nodes(graph.get_nodes_position(None))
+    target = build_gt_target(graph, res, soma=soma)
+    with_soma = far_segment_counts(seg, res, distance, target, block_size=block_size, soma=soma)
+
+    # Brute force: near = inside a selected instance, or within distance of
+    # the skeleton points or the selected instances' surface centers.
+    vox = np.argwhere(seg != 0).astype(float)
+    pts = np.vstack([densify_skeleton_points(graph, 1.0), soma.surface_points(res)])
+    near = cdist(vox, pts).min(axis=1) <= distance
+    near |= soma.inside(vox.astype(int))
+    np.testing.assert_array_equal(with_soma[1], [int(np.sum(~near))])
+
+    # The annotated soma is no longer far; the unannotated one still is.
+    unannotated = int(np.sum(np.kron(mask == 9, np.ones((2, 2, 2), dtype=bool))))
+    assert no_soma[1][0] > with_soma[1][0] >= unannotated - 8  # minus voxels near the skeleton
+    assert with_soma[1][0] > 0
+
+
+def test_soma_counts_match_across_slabs():
+    from em_erl.far import SomaMask, build_gt_target
+
+    seg, mask, graph = _soma_case()
+    soma = SomaMask(mask, scale=(2, 2, 2))
+    soma.select_from_nodes(graph.get_nodes_position(None))
+    target = build_gt_target(graph, (1, 1, 1), soma=soma)
+    whole = far_segment_counts(seg, (1, 1, 1), 3.0, target, soma=soma)
+    slabs = far_segment_counts_volume(seg, (1, 1, 1), 3.0, target, chunk_num=5, soma=soma)
+    np.testing.assert_array_equal(whole[1], slabs[1])

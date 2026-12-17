@@ -16,6 +16,10 @@ eval_volume_chunk:
   # Run the map stage again with --far after --reduce, then --score.
   # far_merge_distance: 3000
   # resolution: [20, 9, 9]
+  # Cell bodies hit by gt nodes join the gt target (80 nm mask = 4,8,8 seg voxels).
+  # soma_mask: /projects/weilab/dataset/zebrafinch/yl_cb_80nm_neuron.h5
+  # soma_scale: [4, 8, 8]
+  # soma_min_hits: 1
 
   backend: slurm
   num_workers: 8

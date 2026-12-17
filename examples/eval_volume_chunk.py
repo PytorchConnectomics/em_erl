@@ -23,6 +23,7 @@ from em_erl.eval import (
 )
 from em_erl.far import (
     SkeletonDistance,
+    SomaMask,
     accumulate_segment_counts,
     densify_skeleton_points,
     far_segment_counts,
@@ -129,6 +130,11 @@ def normalize_config(config):
         raise ValueError(f"resolution must have 3 zyx entries, got {cfg['resolution']!r}")
     if cfg["far_merge_distance"] > 0 and cfg["resolution"] is None:
         raise ValueError("far_merge_distance needs resolution (zyx voxel size, same unit)")
+    # optional cell-body instance mask joining the gt target for the far test
+    cfg["soma_mask"] = cfg.get("soma_mask", "") or ""
+    cfg["soma_dataset"] = cfg.get("soma_dataset", None) or None
+    cfg["soma_scale"] = parse_factor(cfg.get("soma_scale", [1, 1, 1]))
+    cfg["soma_min_hits"] = int(cfg.get("soma_min_hits", 1))
     return cfg
 
 
@@ -204,6 +210,10 @@ def far_output_path_format(config):
     return str(Path(config["workflow_root"]) / "far" / "%04d_%d_%d.h5")
 
 
+def far_target_path(config):
+    return str(Path(config["workflow_root"]) / "far_target.npz")
+
+
 def partial_far_path(config, key):
     return far_output_path_format(config) % tuple(key)
 
@@ -263,6 +273,8 @@ def init_workflow(config):
     pts = graph.get_nodes_position(None)
     write_h5(vertices_path(cfg), pts)
     graph.save_npz(graph_path(cfg))
+    if cfg["far_merge_distance"] > 0:
+        build_far_target(cfg, graph)
     print("initialized chunked volume evaluation workflow")
     print_workflow_summary(cfg, graph)
     return graph
@@ -305,6 +317,47 @@ def _resolve_chunk(cfg, chunk_index=None, chunk_key=None):
 _FAR_CACHE = {}
 
 
+def _soma_mask(cfg, ids=None):
+    if cfg["soma_mask"] == "":
+        return None
+    return SomaMask(cfg["soma_mask"], scale=cfg["soma_scale"], ids=ids, dataset=cfg["soma_dataset"])
+
+
+def build_far_target(cfg, graph=None):
+    """Write far_target.npz: gt skeleton points plus selected soma surfaces (physical)."""
+    cfg = normalize_config(cfg)
+    if graph is None:
+        graph = ERLGraph.from_npz(graph_path(cfg))
+    points = densify_skeleton_points(
+        graph,
+        spacing=min(cfg["resolution"]),
+        coord_resolution=cfg["resolution"],
+    )
+    soma_ids = np.zeros(0, dtype=np.int64)
+    soma_hits = np.zeros(0, dtype=np.int64)
+    soma = _soma_mask(cfg)
+    if soma is not None:
+        try:
+            soma_ids, soma_hits = soma.select_from_nodes(
+                graph.get_nodes_position(None), min_hits=cfg["soma_min_hits"]
+            )
+            surface = soma.surface_points(cfg["resolution"])
+        finally:
+            soma.close()
+        print(
+            f"soma: {len(soma_ids)} instances hit by gt nodes "
+            f"(>= {cfg['soma_min_hits']}): {soma_ids.tolist()}; "
+            f"{len(surface)} surface points"
+        )
+        points = np.vstack([points, surface])
+    path = far_target_path(cfg)
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, points=points, soma_ids=soma_ids, soma_hits=soma_hits)
+    os.replace(tmp, path)
+    print(f"wrote far target: {path} ({len(points)} points)")
+    return path
+
+
 def _far_inputs(cfg):
     """Skeleton distance index and candidate segment ids, cached per process."""
     key = (cfg["workflow_root"], tuple(cfg["resolution"]))
@@ -314,14 +367,16 @@ def _far_inputs(cfg):
             raise FileNotFoundError(
                 f"{lut_path} is missing; run the LUT stage and --reduce before --far"
             )
-        graph = ERLGraph.from_npz(graph_path(cfg))
-        points = densify_skeleton_points(
-            graph,
-            spacing=min(cfg["resolution"]),
-            coord_resolution=cfg["resolution"],
-        )
+        if not os.path.exists(far_target_path(cfg)):
+            build_far_target(cfg)
+        target = np.load(far_target_path(cfg))
+        soma = _soma_mask(cfg, ids=target["soma_ids"])
         candidates = np.unique(read_vol(lut_path))
-        _FAR_CACHE[key] = (SkeletonDistance(points), candidates[candidates != 0])
+        _FAR_CACHE[key] = (
+            SkeletonDistance(target["points"]),
+            candidates[candidates != 0],
+            soma,
+        )
     return _FAR_CACHE[key]
 
 
@@ -338,7 +393,7 @@ def run_far_chunk(config, chunk_index=None, chunk_key=None):
     output_path = partial_far_path(cfg, chunk_key)
     if os.path.exists(output_path):
         return output_path
-    skeleton, candidates = _far_inputs(cfg)
+    skeleton, candidates, soma = _far_inputs(cfg)
     seg_path = cfg["seg_path_format"] % tuple(chunk_key)
     print(f"computing far counts: {output_path}")
     seg = read_vol(seg_path, cfg["dataset"])
@@ -350,6 +405,7 @@ def run_far_chunk(config, chunk_index=None, chunk_key=None):
         candidate_ids=candidates,
         offset_zyx=np.array(chunk_key) * np.array(cfg["factor"]),
         seg_oset=cfg["seg_oset"],
+        soma=soma,
     )
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path + ".tmp.h5"
