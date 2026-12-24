@@ -19,16 +19,36 @@ within ``distance`` of the skeleton or of an instance surface, so the cytoplasm
 around a nucleus mask is covered too. Instances no GT node touches stay far, so
 a merge into an unannotated cell body still counts.
 
-Distances are exact (point-to-densified-skeleton, Euclidean in physical units):
-a coarse block test settles blocks that are wholly near or wholly far, and the
-remaining voxels are queried one by one.
+Distances are Euclidean, in physical units, to points sampled along the skeleton
+edges (``target_spacing``). Blocks that are wholly near or wholly far are settled
+by one query at their center; blocks on the boundary are split once and only the
+voxels of candidate segments left there are queried one by one. The counts are
+those of a query at every voxel.
 """
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
+from .ids import cast_ids, common_id_dtype, isin_ids, lookup_ids, offset_ids
+from .erl import floor_voxel
 from .io import read_h5, write_h5
+
+_NEAR, _FAR, _MIXED = 0, 1, 2
+
+
+def target_spacing(resolution, distance=None):
+    """Gap between skeleton samples: a voxel, or ``distance / 50`` if larger.
+
+    A gap ``s`` overestimates a distance ``d`` to the polyline by at most
+    ``s**2 / (8 * d)``, so ``distance / 50`` moves the cut by less than
+    ``distance / 20000`` (0.15 nm at 3 um) and needs far fewer points.
+    """
+    spacing = float(min(resolution))
+    return spacing if distance is None else max(spacing, float(distance) / 50.0)
 
 
 def densify_skeleton_points(graph, spacing, coord_resolution=None):
@@ -81,7 +101,7 @@ def skeleton_voxel_samples(graph, coord_resolution=None):
     if coord_resolution is not None:
         inv = 1.0 / np.asarray(coord_resolution, dtype=np.float64)
     points = densify_skeleton_points(graph, spacing=1.0, coord_resolution=inv)
-    return np.floor(points).astype(np.int64)
+    return floor_voxel(points)
 
 
 class SkeletonDistance:
@@ -97,7 +117,7 @@ class SkeletonDistance:
         self.num_points = len(points)
         self._tree = cKDTree(points) if self.num_points > 0 else None
 
-    def within(self, coords_zyx, distance):
+    def within(self, coords_zyx, distance, workers=None):
         """Boolean mask: point is within ``distance`` (inclusive) of the skeleton."""
         coords = np.asarray(coords_zyx, dtype=np.float64).reshape(-1, 3)
         if self._tree is None or len(coords) == 0:
@@ -106,14 +126,17 @@ class SkeletonDistance:
             return np.zeros(len(coords), dtype=bool)
         # distance_upper_bound is exclusive; pad it so `d == distance` is found.
         bound = np.nextafter(float(distance), np.inf)
-        d, _ = self._tree.query(coords, k=1, distance_upper_bound=bound, workers=self.workers)
+        workers = self.workers if workers is None else workers
+        d, _ = self._tree.query(coords, k=1, distance_upper_bound=bound, workers=workers)
         return d <= distance
 
 
 class SomaMask:
     """Cell-body instance mask used as part of the GT target.
 
-    :param volume: zyx instance (or binary) mask: an array or an HDF5/Zarr path.
+    :param volume: zyx instance mask: an array or an HDF5/Zarr path. It must label
+        each cell body separately; in a binary mask one annotated soma would
+        select every cell body.
     :param scale: zyx segmentation voxels per mask voxel (e.g. ``(4, 8, 8)`` for
         an 80 nm mask over a 20x9x9 nm segmentation); mask voxel ``m`` covers
         segmentation voxels ``m * scale`` to ``m * scale + scale - 1``.
@@ -123,10 +146,12 @@ class SomaMask:
     def __init__(self, volume, scale=(1, 1, 1), ids=None, dataset=None):
         self.volume = volume
         self.dataset = dataset
-        self.scale = np.asarray(scale, dtype=np.int64).reshape(3)
+        self.scale = np.asarray(scale).astype(np.int64).reshape(3)
+        if np.any(self.scale != np.asarray(scale, dtype=np.float64).reshape(3)):
+            raise ValueError(f"scale entries must be whole voxels, got {scale}")
         if np.any(self.scale <= 0):
             raise ValueError(f"scale entries must be positive, got {scale}")
-        self.ids = None if ids is None else np.unique(np.asarray(ids)).astype(np.int64)
+        self.ids = None if ids is None else np.unique(np.asarray(ids))
         self.hits = None
         self._source = None
 
@@ -157,9 +182,9 @@ class SomaMask:
         shape = np.asarray(self.shape)
         inside = np.all((coarse >= 0) & (coarse < shape), axis=1)
         coarse = coarse[inside]
-        labels = np.zeros(len(coarse), dtype=np.int64)
+        source = self._open()
+        labels = np.zeros(len(coarse), dtype=source.dtype)
         if len(coarse) > 0:
-            source = self._open()
             order = np.argsort(coarse[:, 0], kind="stable")
             zs = coarse[order, 0]
             for z0 in range(int(zs[0]), int(zs[-1]) + 1, slab):
@@ -180,41 +205,37 @@ class SomaMask:
             raise ValueError("SomaMask has no ids; pass ids or call select_from_nodes")
 
     def surface_points(self, resolution, slab=64):
-        """Physical zyx centers of the selected instances' surface voxels.
+        """Physical zyx points on the surface of the selected instances.
 
-        A surface voxel is a selected voxel with a 6-neighbor outside the selection.
+        One point per exposed face of a mask voxel (6-neighbor outside the
+        selection): the center of its outermost layer of segmentation voxels. The
+        distance to an instance is then overestimated only by the sideways offset
+        ``a`` within a face, ``a**2 / (2 * d)``: below 1 nm at 3 um for 80 nm masks.
         """
         self._require_ids()
         res = np.asarray(resolution, dtype=np.float64).reshape(1, 3)
-        if self.ids.size == 0:
-            return np.zeros((0, 3), dtype=np.float64)
+        points = [np.zeros((0, 3), dtype=np.float64)]
         source = self._open()
         total_z = int(source.shape[0])
-        points = []
-        for z0 in range(0, total_z, slab):
+        for z0 in range(0, total_z if self.ids.size > 0 else 0, slab):
             z1 = min(total_z, z0 + slab)
             lo, hi = max(0, z0 - 1), min(total_z, z1 + 1)
-            sel = np.isin(source.read_slab(lo, hi), self.ids)
+            sel = isin_ids(source.read_slab(lo, hi), self.ids)
             if not np.any(sel):
                 continue
             pad = np.pad(sel, 1, constant_values=False)
             core = pad[1:-1, 1:-1, 1:-1]
-            interior = (
-                core
-                & pad[:-2, 1:-1, 1:-1] & pad[2:, 1:-1, 1:-1]
-                & pad[1:-1, :-2, 1:-1] & pad[1:-1, 2:, 1:-1]
-                & pad[1:-1, 1:-1, :-2] & pad[1:-1, 1:-1, 2:]
-            )
-            surface = core & ~interior
-            surface = surface[z0 - lo : z0 - lo + (z1 - z0)]
-            idx = np.argwhere(surface)
-            if len(idx) > 0:
-                idx[:, 0] += z0
-                points.append(idx)
-        if not points:
-            return np.zeros((0, 3), dtype=np.float64)
-        idx = np.vstack(points)
-        return (idx * self.scale + (self.scale - 1) / 2.0) * res
+            for axis in range(3):
+                for side in (-1, 1):
+                    window = [slice(1, -1)] * 3
+                    window[axis] = slice(1 + side, pad.shape[axis] - 1 + side)
+                    exposed = core & ~pad[tuple(window)]
+                    idx = np.argwhere(exposed[z0 - lo : z1 - lo])
+                    idx[:, 0] += z0
+                    face = idx * self.scale + (self.scale - 1) / 2.0
+                    face[:, axis] += side * (self.scale[axis] - 1) / 2.0
+                    points.append(face)
+        return np.vstack(points) * res
 
     def inside(self, vox_zyx):
         """Boolean: segmentation voxel (global zyx) lies in a selected instance."""
@@ -230,34 +251,189 @@ class SomaMask:
             return out
         c = coarse[valid]
         lo = c.min(axis=0)
-        hi = c.max(axis=0) + 1
-        block = self._open().read_slab(int(lo[0]), int(hi[0]))[
-            :, lo[1] : hi[1], lo[2] : hi[2]
-        ]
-        sel = np.isin(block, self.ids)
+        sel = self.selected_block(lo, c.max(axis=0) + 1)
         c = c - lo
         out[valid] = sel[c[:, 0], c[:, 1], c[:, 2]]
         return out
 
+    def selected_block(self, lo, hi):
+        """Boolean mask-voxel block ``[lo, hi)``: in a selected instance.
 
-def build_gt_target(graph, resolution, coord_resolution=None, soma=None, spacing=None):
+        Positions outside the mask volume are False.
+        """
+        self._require_ids()
+        lo = np.asarray(lo, dtype=np.int64)
+        hi = np.asarray(hi, dtype=np.int64)
+        out = np.zeros(hi - lo, dtype=bool)
+        a = np.maximum(lo, 0)
+        b = np.minimum(hi, np.asarray(self.shape))
+        if self.ids.size == 0 or np.any(b <= a):
+            return out
+        dst = tuple(slice(int(i), int(j)) for i, j in zip(a - lo, b - lo))
+        out[dst] = isin_ids(self._open().read_block(a, b), self.ids)
+        return out
+
+
+def build_gt_target(
+    graph, resolution, coord_resolution=None, soma=None, spacing=None, distance=None, workers=-1
+):
     """``SkeletonDistance`` over GT skeleton points plus selected soma surfaces.
 
     :param resolution: zyx segmentation voxel size (physical units).
     :param coord_resolution: as in ``densify_skeleton_points``.
     :param soma: optional ``SomaMask`` with ids selected.
+    :param distance: far threshold the target will be used with; sets the
+        default ``spacing`` (``target_spacing``).
     """
-    spacing = float(min(resolution)) if spacing is None else float(spacing)
+    spacing = target_spacing(resolution, distance) if spacing is None else float(spacing)
     points = densify_skeleton_points(graph, spacing=spacing, coord_resolution=coord_resolution)
     if soma is not None:
         points = np.vstack([points, soma.surface_points(resolution)])
-    return SkeletonDistance(points)
+    return SkeletonDistance(points, workers=workers)
 
 
 def default_block_size(resolution, distance):
     """Block edge (voxels) for the coarse test: about an eighth of ``distance``."""
     res = np.asarray(resolution, dtype=np.float64)
     return np.maximum(1, np.floor(float(distance) / (8.0 * res))).astype(np.int64)
+
+
+def _num_threads(workers):
+    if workers is not None and workers > 0:
+        return int(workers)
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def _runs(values):
+    """Starts and lengths of the runs of equal values in a 1D array."""
+    starts = np.concatenate([[0], np.flatnonzero(values[1:] != values[:-1]) + 1])
+    return starts, np.diff(np.append(starts, len(values)))
+
+
+def _expand_runs(starts, lengths):
+    """Concatenated ``arange(start, start + length)`` for every run."""
+    first = np.cumsum(lengths) - lengths
+    return np.arange(int(lengths.sum()), dtype=np.int64) + np.repeat(starts - first, lengths)
+
+
+class _FarCounter:
+    """Far-voxel counts of one segmentation block (see ``far_segment_counts``)."""
+
+    def __init__(self, seg, resolution, distance, skeleton, candidates, offset, block, soma):
+        self.seg = seg
+        self.res = resolution
+        self.distance = distance
+        self.skeleton = skeleton
+        self.candidates = candidates
+        self.offset = offset
+        self.block = np.minimum(block, seg.shape)
+        # Boundary blocks are split into about 4 per axis before voxel queries.
+        self.sub_block = np.maximum(1, self.block // 4)
+        self.grid = -(-np.asarray(seg.shape) // self.block)
+        self._load_soma(soma)
+
+    def _load_soma(self, soma):
+        self.soma = None
+        if soma is None:
+            return
+        lo = self.offset // soma.scale
+        hi = (self.offset + self.seg.shape - 1) // soma.scale + 1
+        selected = soma.selected_block(lo, hi)
+        if np.any(selected):
+            self.soma, self.soma_lo, self.soma_scale = selected, lo, soma.scale
+
+    def _settle(self, blocks, size):
+        """State of blocks (grid zyx rows) from one distance query at each center."""
+        centers = (blocks * size + (size - 1) / 2.0 + self.offset) * self.res
+        # The margin absorbs rounding; it only sends more blocks to the exact test.
+        half_diag = 0.5 * float(np.linalg.norm((size - 1) * self.res)) + 1e-6 * self.distance
+        state = np.full(len(blocks), _FAR, dtype=np.uint8)
+        maybe = np.flatnonzero(self.skeleton.within(centers, self.distance + half_diag, workers=1))
+        near = self.skeleton.within(centers[maybe], self.distance - half_diag, workers=1)
+        state[maybe] = np.where(near, _NEAR, _MIXED)
+        return state
+
+    def _layer_state(self, gz):
+        gy, gx = np.indices((self.grid[1], self.grid[2])).reshape(2, -1)
+        blocks = np.stack([np.full(len(gy), gz), gy, gx], axis=1)
+        state = self._settle(blocks, self.block)
+        if self.soma is not None:
+            # A far block holding cell-body voxels needs the voxel test.
+            far = np.flatnonzero(state == _FAR)
+            lo = blocks[far] * self.block + self.offset
+            hi = np.minimum(lo + self.block, self.offset + self.seg.shape) - 1
+            lo = lo // self.soma_scale - self.soma_lo
+            hi = hi // self.soma_scale - self.soma_lo + 1
+            for i, a, b in zip(far, lo, hi):
+                if self.soma[a[0] : b[0], a[1] : b[1], a[2] : b[2]].any():
+                    state[i] = _MIXED
+        return state.reshape(self.grid[1], self.grid[2])
+
+    def _far_voxels(self, vox):
+        """Boolean per voxel (rows of block-local zyx)."""
+        far = np.zeros(len(vox), dtype=bool)
+        todo = np.arange(len(vox))
+        if self.soma is not None:
+            c = (vox + self.offset) // self.soma_scale - self.soma_lo
+            todo = np.flatnonzero(~self.soma[c[:, 0], c[:, 1], c[:, 2]])
+            if len(todo) == 0:
+                return far
+            vox = vox[todo]
+        if np.any(self.sub_block > 1):
+            sub = vox // self.sub_block
+            lo = sub.min(axis=0)
+            dims = sub.max(axis=0) - lo + 1
+            key = np.ravel_multi_index(tuple((sub - lo).T), dims)
+            used = np.zeros(int(np.prod(dims)), dtype=bool)
+            used[key] = True
+            keys = np.flatnonzero(used)
+            state = np.zeros(len(used), dtype=np.uint8)
+            blocks = np.stack(np.unravel_index(keys, dims), axis=1) + lo
+            state[keys] = self._settle(blocks, self.sub_block)
+            state = state[key]
+            far[todo[state == _FAR]] = True
+            mixed = state == _MIXED
+            todo, vox = todo[mixed], vox[mixed]
+        if len(todo) > 0:
+            coords = (vox + self.offset) * self.res
+            far[todo] = ~self.skeleton.within(coords, self.distance, workers=1)
+        return far
+
+    def _count_box(self, state, z0, y0, x0, box):
+        """``(ids, counts)`` of one box whose blocks share a state."""
+        flat = box.reshape(-1)
+        starts, lengths = _runs(flat)
+        ids = flat[starts]
+        keep = ids != 0
+        if self.candidates is not None:
+            keep &= lookup_ids(ids, self.candidates)
+        ids, starts, lengths = ids[keep], starts[keep], lengths[keep]
+        if state == _MIXED and len(ids) > 0:
+            index = _expand_runs(starts, lengths)
+            vox = np.stack(np.unravel_index(index, box.shape), axis=1)
+            vox += np.array([z0, y0, x0])
+            far = self._far_voxels(vox)
+            lengths = np.add.reduceat(far.astype(np.int64), np.cumsum(lengths) - lengths)
+            ids, lengths = ids[lengths > 0], lengths[lengths > 0]
+        return ids, lengths
+
+    def count_layer(self, gz):
+        """Counts of one block-thick z layer."""
+        state = self._layer_state(gz)
+        z0 = int(gz * self.block[0])
+        layer = self.seg[z0 : z0 + int(self.block[0])]
+        parts = []
+        for gy in np.flatnonzero(np.any(state != _NEAR, axis=1)):
+            y0 = int(gy * self.block[1])
+            for gx, num in zip(*_runs(state[gy])):
+                if state[gy, gx] == _NEAR:
+                    continue
+                x0, x1 = int(gx * self.block[2]), int((gx + num) * self.block[2])
+                box = layer[:, y0 : y0 + int(self.block[1]), x0:x1]
+                parts.append(self._count_box(state[gy, gx], z0, y0, x0, box))
+        return accumulate_segment_counts(parts)
 
 
 def far_segment_counts(
@@ -270,6 +446,7 @@ def far_segment_counts(
     seg_oset=0,
     block_size=None,
     soma=None,
+    workers=None,
 ):
     """Count, per segment, voxels farther than ``distance`` from every GT skeleton.
 
@@ -283,8 +460,10 @@ def far_segment_counts(
     :param offset_zyx: voxel offset of ``seg`` in the full volume.
     :param seg_oset: scalar added to non-zero segment ids, as in the LUT tiles.
     :param block_size: zyx voxels per coarse block; default ``default_block_size``.
+        Changes the speed, not the counts.
     :param soma: optional ``SomaMask``; voxels inside its selected instances are
         never far. Its surfaces must already be in ``skeleton`` (``build_gt_target``).
+    :param workers: threads; default ``skeleton.workers``, -1 for every core.
     :return: ``(ids, counts)`` sorted by id; segment 0 is never counted.
     """
     seg = np.asarray(seg)
@@ -295,63 +474,41 @@ def far_segment_counts(
     if distance <= 0:
         raise ValueError(f"distance must be positive, got {distance}")
 
-    keep = seg != 0
+    candidates = None
     if candidate_ids is not None:
-        candidate_ids = np.asarray(candidate_ids)
-        candidate_ids = candidate_ids[candidate_ids != 0]
+        candidates = np.asarray(candidate_ids).reshape(-1)
+        candidates = candidates[candidates != 0]
         if seg_oset:
-            candidate_ids = candidate_ids.astype(np.int64, copy=False) - int(seg_oset)
-            candidate_ids = candidate_ids[candidate_ids > 0]
-        # dtype must match seg: mixed uint64/int64 in np.isin goes through float64.
-        keep &= np.isin(seg, candidate_ids.astype(seg.dtype, copy=False))
-    flat = np.flatnonzero(keep)
-    empty = (np.zeros(0, dtype=seg.dtype), np.zeros(0, dtype=np.int64))
-    if len(flat) == 0:
-        return empty
-    ids = seg.reshape(-1)[flat]
+            # Undo the offset in uint64; ids at or below it cannot come from seg.
+            candidates = cast_ids(candidates, np.uint64)
+            shift = np.uint64(abs(int(seg_oset)))
+            if seg_oset > 0:
+                candidates = candidates[candidates > shift] - shift
+            else:
+                candidates = candidates + shift
+        candidates = np.unique(cast_ids(candidates, seg.dtype))
+    if seg.size == 0 or (candidates is not None and candidates.size == 0):
+        return np.zeros(0, dtype=seg.dtype), np.zeros(0, dtype=np.int64)
 
+    block = default_block_size(res, distance) if block_size is None else block_size
+    block = np.asarray(block, dtype=np.int64).reshape(3)
+    if np.any(block <= 0):
+        raise ValueError(f"block_size entries must be positive, got {block_size}")
     offset = np.asarray(offset_zyx, dtype=np.int64).reshape(3)
-    if skeleton.num_points == 0:
-        far = np.ones(len(flat), dtype=bool)
+    counter = _FarCounter(seg, res, distance, skeleton, candidates, offset, block, soma)
+
+    layers = range(int(counter.grid[0]))
+    threads = min(_num_threads(skeleton.workers if workers is None else workers), len(layers))
+    if threads > 1:
+        # NumPy and cKDTree release the GIL, so threads share seg without copies.
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            parts = list(pool.map(counter.count_layer, layers))
     else:
-        block = (
-            default_block_size(res, distance)
-            if block_size is None
-            else np.asarray(block_size, dtype=np.int64).reshape(3)
-        )
-        shape = np.asarray(seg.shape, dtype=np.int64)
-        grid = -(-shape // block)
-        # Classify every block of the grid once by its center.
-        bz, by, bx = np.meshgrid(*[np.arange(n) for n in grid], indexing="ij")
-        blk_zyx = np.stack([bz.ravel(), by.ravel(), bx.ravel()], axis=1)
-        centers = ((blk_zyx * block + (block - 1) / 2.0) + offset) * res
-        half_diag = 0.5 * float(np.linalg.norm((block - 1) * res))
-        near_all = skeleton.within(centers, distance - half_diag)
-        maybe = skeleton.within(centers, distance + half_diag)
-        # near_all: every voxel in the block is within distance.
-        # ~maybe: every voxel in the block is beyond distance.
-        vz, vy, vx = np.unravel_index(flat, seg.shape)
-        blk = ((vz // block[0]) * grid[1] + vy // block[1]) * grid[2] + vx // block[2]
-        far = ~maybe[blk]
-        ambiguous = np.flatnonzero((maybe & ~near_all)[blk])
-        del blk
-        if ambiguous.size > 0:
-            coords = np.stack([vz[ambiguous], vy[ambiguous], vx[ambiguous]], axis=1)
-            coords = (coords + offset) * res
-            far[ambiguous] = ~skeleton.within(coords, distance)
-
-    if soma is not None and np.any(far):
-        far_idx = np.flatnonzero(far)
-        vox = np.stack(np.unravel_index(flat[far_idx], seg.shape), axis=1) + offset
-        far[far_idx[soma.inside(vox)]] = False
-
-    far_ids = ids[far]
-    if far_ids.size == 0:
-        return empty
-    uniq, counts = np.unique(far_ids, return_counts=True)
-    if seg_oset:
-        uniq = uniq + np.asarray(seg_oset, dtype=uniq.dtype)
-    return uniq, counts.astype(np.int64)
+        parts = [counter.count_layer(gz) for gz in layers]
+    ids, counts = accumulate_segment_counts(parts)
+    if len(ids) == 0:
+        return np.zeros(0, dtype=seg.dtype), counts
+    return offset_ids(ids, seg_oset), counts
 
 
 def accumulate_segment_counts(parts):
@@ -359,15 +516,13 @@ def accumulate_segment_counts(parts):
     parts = [(np.asarray(i), np.asarray(c)) for i, c in parts if len(i) > 0]
     if not parts:
         return np.zeros(0, dtype=np.uint64), np.zeros(0, dtype=np.int64)
-    dtype = np.result_type(*[i.dtype for i, _ in parts])
-    if dtype == np.float64:
-        # uint64 + int64 would promote to float64 and lose large ids.
-        dtype = np.uint64
+    dtype = common_id_dtype([i.dtype for i, _ in parts])
     ids = np.concatenate([i.astype(dtype, copy=False) for i, _ in parts])
     counts = np.concatenate([c.astype(np.int64, copy=False) for _, c in parts])
     uniq, inverse = np.unique(ids, return_inverse=True)
-    total = np.bincount(inverse.reshape(-1), weights=counts, minlength=len(uniq))
-    return uniq, np.rint(total).astype(np.int64)
+    total = np.zeros(len(uniq), dtype=np.int64)
+    np.add.at(total, inverse.reshape(-1), counts)
+    return uniq, total
 
 
 def far_segment_counts_volume(
@@ -381,6 +536,7 @@ def far_segment_counts_volume(
     segment_dataset=None,
     block_size=None,
     soma=None,
+    workers=None,
 ):
     """``far_segment_counts`` over a whole volume, read in ``chunk_num`` z slabs.
 
@@ -408,15 +564,33 @@ def far_segment_counts_volume(
                     offset_zyx=(z0, 0, 0),
                     block_size=block_size,
                     soma=soma,
+                    workers=workers,
                 )
             )
     return accumulate_segment_counts(parts)
 
 
-def write_segment_counts(path, ids, counts):
-    write_h5(path, [np.asarray(ids), np.asarray(counts, dtype=np.int64)], ["ids", "counts"])
+def write_segment_counts(path, ids, counts, key=""):
+    """Write counts; ``key`` names the inputs they were computed from."""
+    write_h5(
+        path,
+        [
+            np.asarray(ids),
+            np.asarray(counts, dtype=np.int64),
+            np.frombuffer(key.encode(), dtype=np.uint8),
+        ],
+        ["ids", "counts", "key"],
+    )
 
 
 def read_segment_counts(path):
     ids, counts = read_h5(path, ["ids", "counts"])
     return np.asarray(ids), np.asarray(counts, dtype=np.int64)
+
+
+def read_segment_counts_key(path):
+    """``key`` given to ``write_segment_counts``; "" without one or if unreadable."""
+    try:
+        return read_h5(path, "key").tobytes().decode()
+    except (KeyError, OSError, UnicodeDecodeError):
+        return ""

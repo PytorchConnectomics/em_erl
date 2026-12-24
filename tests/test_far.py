@@ -197,16 +197,16 @@ def test_soma_selection_surface_and_inside():
     assert SomaMask(mask, (2, 2, 2)).select_from_nodes(graph.get_nodes_position(None), min_hits=100)[0].size == 0
 
 
+    # Points sit on the outer seg voxels of the instance, facing out of it.
     surf = soma.surface_points((1, 1, 1))
-    sel = mask == 7
-    pad = np.pad(sel, 1)
-    interior = sel.copy()
-    for ax in range(3):
-        for d in (-1, 1):
-            interior &= np.roll(pad, d, axis=ax)[1:-1, 1:-1, 1:-1]
-    assert len(surf) == int(np.sum(sel & ~interior))
-    # centers of 2x2x2 seg blocks
-    np.testing.assert_allclose(surf % 2, 0.5)
+    inside = np.pad(np.kron(mask == 7, np.ones((2, 2, 2), dtype=bool)), 1)
+    assert len(surf) > 0
+    lo, hi = np.floor(surf).astype(int) + 1, np.ceil(surf).astype(int) + 1
+    assert inside[tuple(lo.T)].all() and inside[tuple(hi.T)].all()
+    exposed = sum(
+        np.sum(inside & ~np.roll(inside, d, axis=ax)) for ax in range(3) for d in (-1, 1)
+    )
+    assert len(surf) * 4 == exposed  # each 2x2 mask-voxel face gives one point
 
     assert soma.inside([[12, 16, 16]])[0]
     assert not soma.inside([[12, 36, 36]])[0]
@@ -274,3 +274,191 @@ def test_long_edge_through_a_soma_is_found_by_voxel_samples():
         np.unique(skeleton_voxel_samples(physical, coord_resolution=(20, 9, 9)), axis=0),
         np.unique(samples, axis=0),
     )
+
+
+BIG = 2**60  # float64 spacing is 256 here
+
+
+def _far_everywhere(seg, **kwargs):
+    return far_segment_counts(seg, (1, 1, 1), 1.0, SkeletonDistance(np.zeros((0, 3))), **kwargs)
+
+
+def test_candidate_ids_outside_the_seg_dtype_do_not_wrap():
+    seg = np.ones((1, 1, 4), dtype=np.uint16)
+    assert len(_far_everywhere(seg, candidate_ids=np.array([2**16 + 1], dtype=np.uint64))[0]) == 0
+
+
+def test_seg_oset_can_exceed_the_seg_dtype():
+    ids, counts = _far_everywhere(np.ones((1, 1, 4), dtype=np.uint16), seg_oset=100000)
+    np.testing.assert_array_equal(ids, [100001])
+    np.testing.assert_array_equal(counts, [4])
+
+
+def test_neighbouring_64_bit_ids_stay_distinct():
+    seg = np.array([[[BIG + 1, BIG + 2, BIG + 2, BIG + 3]]], dtype=np.uint64)
+    ids, counts = _far_everywhere(seg, candidate_ids=np.array([BIG + 2, BIG + 3], dtype=np.uint64))
+    assert ids.tolist() == [BIG + 2, BIG + 3]
+    assert counts.tolist() == [2, 1]
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("seed", range(4))
+def test_random_blobs_with_soma_match_brute_force(seed, workers):
+    """Coherent segments, chunk offsets, a soma mask that misses part of the chunk."""
+    from em_erl.far import SomaMask, build_gt_target
+
+    rng = np.random.default_rng(seed)
+    res = np.array([20.0, 9.0, 9.0])
+    offset = np.array([5, 16, 3])
+    small = rng.integers(0, 4, size=(5, 6, 7)).astype(np.uint64)
+    seg = small.repeat(5, 0).repeat(9, 1).repeat(8, 2)
+    seg[seg > 0] += np.uint64(BIG)
+    scale = (2, 4, 4)
+    mask = np.zeros((12, 14, 15), dtype=np.uint16)
+    mask[2:9, 4:11, 3:9] = 3
+    mask[0:3, 0:3, 9:12] = 8  # not touched by the skeleton: stays far
+    graph = skel_to_erlgraph(_line_graph((8, 30, 20), (28, 60, 50), 9))
+    soma = SomaMask(mask, scale)
+    ids, _ = soma.select_from_nodes(graph.get_nodes_position(None))
+    np.testing.assert_array_equal(ids, [3])
+    target = build_gt_target(graph, res, coord_resolution=res, soma=soma)
+
+    distance = 90.0
+    candidates = np.array([BIG + 1, BIG + 3], dtype=np.uint64)
+    got = far_segment_counts(
+        seg, res, distance, target, candidates, offset, soma=soma, workers=workers
+    )
+    vox = np.argwhere(np.isin(seg, candidates))
+    points = np.vstack(
+        [densify_skeleton_points(graph, 9.0, coord_resolution=res), soma.surface_points(res)]
+    )
+    far = cdist((vox + offset) * res, points).min(axis=1) > distance
+    far &= ~soma.inside(vox + offset)
+    assert 0 < far.sum() < len(far)
+    expected = np.unique(seg[tuple(vox[far].T)], return_counts=True)
+    np.testing.assert_array_equal(got[0], expected[0])
+    np.testing.assert_array_equal(got[1], expected[1])
+
+
+def test_soma_block_matches_inside_past_the_mask_bounds():
+    from em_erl.far import SomaMask
+
+    mask = np.ones((2, 3, 4), dtype=np.uint64) * np.uint64(BIG + 1)
+    mask[0, 0, 0] = BIG + 2
+    soma = SomaMask(mask, ids=np.array([BIG + 1], dtype=np.uint64))
+    block = soma.selected_block((-1, 1, 2), (4, 5, 6))
+    expected = soma.inside(np.argwhere(np.ones_like(block)) + (-1, 1, 2)).reshape(block.shape)
+    np.testing.assert_array_equal(block, expected)
+    assert block.sum() == 2 * 2 * 2
+    assert not soma.inside([[0, 0, 0]])[0]
+
+
+def test_target_spacing_error_bound():
+    from em_erl.far import target_spacing
+
+    distance = 3000.0
+    spacing = target_spacing((20, 9, 9), distance)
+    assert spacing == 60.0
+    assert target_spacing((20, 9, 9), 100.0) == 9.0
+    # Worst case: beside the middle of a gap.
+    assert np.hypot(distance, spacing / 2) - distance <= distance / 20000
+
+
+def test_physical_nodes_map_back_to_their_voxel():
+    """float32 physical coordinates must not floor to the previous voxel."""
+    from em_erl.far import skeleton_voxel_samples
+
+    vox = np.stack([np.arange(2000)] * 3, axis=1)
+    res = (8.1, 3.3, 9.0)
+    edges = np.stack([np.arange(1999), np.arange(1, 2000)], axis=1)
+    graph = skel_to_erlgraph(
+        {"0": SimpleNamespace(vertices=vox, edges=edges)}, skeleton_resolution=res
+    )
+    np.testing.assert_array_equal(graph.get_nodes_position(res), vox)
+    np.testing.assert_array_equal(skeleton_voxel_samples(graph, res)[:2000], vox)
+
+
+@pytest.mark.parametrize("source", ["far", "mask"])
+def test_blame_is_per_skeleton_and_segment(source):
+    """A skeleton blamed for segment 1 keeps its edges on segment 2, which it only
+    grazes (3 nodes < merge_threshold 5)."""
+    graph = skel_to_erlgraph(_line_graph((0, 0, 0), (0, 0, 12), 13))
+    lut = np.array([1] * 10 + [2] * 3, dtype=np.uint64)
+
+    def erl(bad):
+        if source == "far":
+            far = (np.array(bad, dtype=np.uint64), np.full(len(bad), 99))
+            return compute_erl_score(graph, lut, None, 5, far_segment_counts=far).skeleton_erl[0]
+        return compute_erl_score(graph, lut, np.repeat(bad, 99), 5).skeleton_erl[0]
+
+    assert erl([1]) == pytest.approx(2 * 2 / 12)
+    assert erl([2]) == pytest.approx((9 * 9 + 2 * 2) / 12)
+    assert erl([1, 2]) == pytest.approx(erl([1]))
+
+
+def test_far_ids_outside_the_lut_dtype_are_ignored():
+    graph = skel_to_erlgraph(_line_graph((0, 0, 0), (0, 0, 4), 5))
+    far = (np.array([2**32 + 1], dtype=np.uint64), np.array([99]))
+    score = compute_erl_score(graph, np.ones(5, np.uint32), None, 0, far_segment_counts=far)
+    assert score.skeleton_erl[0] == pytest.approx(4.0)
+
+
+def test_distance_to_a_coarse_soma_starts_at_its_outer_voxel():
+    from em_erl.far import SomaMask, build_gt_target
+
+    soma = SomaMask(np.array([[[1, 0]]], dtype=np.uint8), scale=(1, 1, 10), ids=[1])
+    graph = skel_to_erlgraph(_line_graph((0, 0, 0), (0, 0, 1), 2))
+    target = build_gt_target(graph, (1, 1, 1), soma=soma)
+    # The soma covers x = 0..9, so x = 10, 11 are within 2 of it.
+    _, counts = far_segment_counts(np.ones((1, 1, 20), np.uint8), (1, 1, 1), 2.0, target, soma=soma)
+    np.testing.assert_array_equal(counts, [8])
+
+
+def test_soma_scale_must_be_whole_voxels():
+    from em_erl.far import SomaMask
+
+    with pytest.raises(ValueError, match="whole"):
+        SomaMask(np.zeros((1, 1, 1), np.uint8), scale=(4, 80 / 9, 80 / 9))
+
+
+def test_block_bound_survives_rounding():
+    """The voxel is at exactly ``distance`` and its block center at distance + radius."""
+    seg = np.zeros((2, 2, 2), dtype=np.uint8)
+    seg[1, 1, 1] = 1
+    skeleton = SkeletonDistance(np.array([[3.0, 3.0, 3.0]]))
+    ids, _ = far_segment_counts(seg, (1, 1, 1), np.sqrt(12.0), skeleton, block_size=(2, 2, 2))
+    assert len(ids) == 0
+
+
+def test_omitted_nodes_are_not_a_merge():
+    graph = skel_to_erlgraph(
+        {**_line_graph((0, 0, 0), (0, 0, 9), 10), "1": _line_graph((5, 0, 0), (5, 0, 9), 10)["0"]}
+    )
+    lut = np.zeros(20, dtype=np.uint64)
+    lut[:5], lut[10:15] = 1, 2
+    score = compute_erl_score(graph, lut, np.zeros(9, np.uint64), 3, verbose=True)
+    assert not score.merged_seg and len(score.merged_mask) == 0
+    np.testing.assert_allclose(score.skeleton_erl, 4 * 4 / 9)
+
+
+@pytest.mark.parametrize("seg_oset", [10, -10])
+def test_seg_oset_with_ids_past_int64(seg_oset):
+    seg = np.array([[[2**63]]], dtype=np.uint64)
+    ids, counts = _far_everywhere(
+        seg, candidate_ids=np.array([2**63 + 10], np.uint64), seg_oset=10
+    )
+    assert (ids.tolist(), counts.tolist()) == ([2**63 + 10], [1])
+    small = np.full((1, 1, 2), 30, dtype=np.uint8)
+    ids, _ = _far_everywhere(small, candidate_ids=[30 + seg_oset], seg_oset=seg_oset)
+    assert ids.tolist() == [30 + seg_oset]
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int32, np.int64, np.uint64])
+def test_cast_ids_is_exact_for_every_dtype(dtype):
+    from em_erl.ids import cast_ids
+
+    for source in (np.int8, np.uint16, np.int64, np.uint64):
+        info = np.iinfo(source)
+        ids = np.array([info.min, 0, 7, info.max - 1, info.max], dtype=source)
+        want = [i for i in ids.tolist() if np.iinfo(dtype).min <= i <= np.iinfo(dtype).max]
+        assert cast_ids(ids, dtype).tolist() == want

@@ -3,10 +3,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import argparse
 import copy
+import hashlib
 import itertools
+import json
 import multiprocessing
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import textwrap
@@ -28,7 +31,9 @@ from em_erl.far import (
     densify_skeleton_points,
     far_segment_counts,
     read_segment_counts,
+    read_segment_counts_key,
     skeleton_voxel_samples,
+    target_spacing,
     write_segment_counts,
 )
 
@@ -96,6 +101,8 @@ def parse_factor(spec):
         factor = [int(x.strip()) for x in spec.split(",") if x.strip() != ""]
     else:
         factor = [int(x) for x in spec]
+        if any(a != float(b) for a, b in zip(factor, spec)):
+            raise ValueError(f"factor entries must be whole voxels, got {spec!r}")
     if len(factor) != 3:
         raise ValueError(f"factor must have length 3, got {factor!r}")
     return factor
@@ -318,10 +325,74 @@ def _resolve_chunk(cfg, chunk_index=None, chunk_key=None):
 _FAR_CACHE = {}
 
 
+def _far_is_current(path, counts_key):
+    return os.path.exists(path) and read_segment_counts_key(path) == counts_key
+
+
 def _soma_mask(cfg, ids=None):
     if cfg["soma_mask"] == "":
         return None
     return SomaMask(cfg["soma_mask"], scale=cfg["soma_scale"], ids=ids, dataset=cfg["soma_dataset"])
+
+
+def _digest(*items):
+    """Hash of arrays and JSON-able settings."""
+    sha = hashlib.sha256()
+    for item in items:
+        if isinstance(item, np.ndarray):
+            sha.update(f"{item.dtype.str}{item.shape}".encode())
+            sha.update(np.ascontiguousarray(item).tobytes())
+        else:
+            sha.update(json.dumps(item, sort_keys=True).encode())
+    return sha.hexdigest()
+
+
+def _file_stamp(path):
+    """Size and mtime of a file (of every file in a Zarr directory); None if missing."""
+    if not path or not os.path.exists(path):
+        return None
+    if os.path.isdir(path):
+        files = sorted(p for p in Path(path).rglob("*") if p.is_file())
+        return [[str(p.relative_to(path)), *_file_stamp(p)] for p in files]
+    stat = os.stat(path)
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def _far_target_key(cfg, graph):
+    """Digest of everything far_target.npz is computed from."""
+    return _digest(
+        graph.node_coords_zyx,
+        graph.edge_u,
+        graph.edge_v,
+        [cfg["resolution"], target_spacing(cfg["resolution"], cfg["far_merge_distance"])],
+        [cfg["soma_mask"], cfg["soma_dataset"], cfg["soma_scale"], cfg["soma_min_hits"]],
+        _file_stamp(cfg["soma_mask"]),
+    )
+
+
+def far_counts_key(cfg):
+    """Digest of everything a partial far file is computed from, except the
+    segmentation content: a changed setting, skeleton, soma or LUT must not reuse
+    counts from an earlier run in the same workflow_root."""
+    cfg = normalize_config(cfg)
+    if cfg["far_merge_distance"] <= 0:
+        raise ValueError("--far needs far_merge_distance > 0 in the config")
+    return _digest(
+        _far_target_key(cfg, ERLGraph.from_npz(graph_path(cfg))),
+        _far_candidates(cfg),
+        [cfg["far_merge_distance"], cfg["seg_path_format"], cfg["dataset"]],
+        [cfg["factor"], cfg["seg_oset"]],
+    )
+
+
+def _far_candidates(cfg):
+    lut_path = combined_lut_path(cfg)
+    if not os.path.exists(lut_path):
+        raise FileNotFoundError(
+            f"{lut_path} is missing; run the LUT stage and --reduce before --far"
+        )
+    candidates = np.unique(read_vol(lut_path))
+    return candidates[candidates != 0]
 
 
 def build_far_target(cfg, graph=None):
@@ -331,7 +402,7 @@ def build_far_target(cfg, graph=None):
         graph = ERLGraph.from_npz(graph_path(cfg))
     points = densify_skeleton_points(
         graph,
-        spacing=min(cfg["resolution"]),
+        spacing=target_spacing(cfg["resolution"], cfg["far_merge_distance"]),
         coord_resolution=cfg["resolution"],
     )
     soma_ids = np.zeros(0, dtype=np.int64)
@@ -353,54 +424,75 @@ def build_far_target(cfg, graph=None):
         )
         points = np.vstack([points, surface])
     path = far_target_path(cfg)
-    tmp = path + ".tmp.npz"
-    np.savez(tmp, points=points, soma_ids=soma_ids, soma_hits=soma_hits)
+    # Array tasks may build it at the same time; each writes its own temporary file.
+    tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp.npz"
+    np.savez(
+        tmp,
+        points=points,
+        soma_ids=soma_ids,
+        soma_hits=soma_hits,
+        key=_far_target_key(cfg, graph),
+    )
     if soma is not None:
-        with open(str(Path(cfg["workflow_root"]) / "far_soma_ids.txt"), "w") as handle:
+        ids_path = str(Path(cfg["workflow_root"]) / "far_soma_ids.txt")
+        ids_tmp = f"{ids_path}.{socket.gethostname()}.{os.getpid()}.tmp"
+        with open(ids_tmp, "w") as handle:
             handle.write("# soma_id\tskeleton_voxel_samples\n")
             for sid, hit in zip(soma_ids.tolist(), soma_hits.tolist()):
                 handle.write(f"{sid}\t{hit}\n")
+        os.replace(ids_tmp, ids_path)
     os.replace(tmp, path)
     print(f"wrote far target: {path} ({len(points)} points)")
     return path
 
 
-def _far_inputs(cfg):
-    """Skeleton distance index and candidate segment ids, cached per process."""
-    key = (cfg["workflow_root"], tuple(cfg["resolution"]))
+def _load_far_target(cfg):
+    path = far_target_path(cfg)
+    graph = ERLGraph.from_npz(graph_path(cfg))
+    if os.path.exists(path):
+        with np.load(path) as target:
+            if "key" in target and str(target["key"]) == _far_target_key(cfg, graph):
+                return target["points"], target["soma_ids"]
+        print(f"far target is out of date, rebuilding: {path}")
+    build_far_target(cfg, graph)
+    with np.load(path) as target:
+        return target["points"], target["soma_ids"]
+
+
+def _far_inputs(cfg, key):
+    """Skeleton distance index, candidate segment ids and soma mask, cached per process."""
     if key not in _FAR_CACHE:
-        lut_path = combined_lut_path(cfg)
-        if not os.path.exists(lut_path):
-            raise FileNotFoundError(
-                f"{lut_path} is missing; run the LUT stage and --reduce before --far"
-            )
-        if not os.path.exists(far_target_path(cfg)):
-            build_far_target(cfg)
-        target = np.load(far_target_path(cfg))
-        soma = _soma_mask(cfg, ids=target["soma_ids"])
-        candidates = np.unique(read_vol(lut_path))
+        points, soma_ids = _load_far_target(cfg)
+        # One process per core: a pool worker must not start threads of its own.
+        workers = 1 if multiprocessing.parent_process() is not None else -1
+        for _, _, soma in _FAR_CACHE.values():
+            if soma is not None:
+                soma.close()
+        _FAR_CACHE.clear()
         _FAR_CACHE[key] = (
-            SkeletonDistance(target["points"]),
-            candidates[candidates != 0],
-            soma,
+            SkeletonDistance(points, workers=workers),
+            _far_candidates(cfg),
+            _soma_mask(cfg, ids=soma_ids),
         )
     return _FAR_CACHE[key]
 
 
-def run_far_chunk(config, chunk_index=None, chunk_key=None):
+def run_far_chunk(config, chunk_index=None, chunk_key=None, counts_key=None):
     """Count far-from-gt voxels per candidate segment in one segmentation chunk.
 
     Every chunk is read, including chunks without skeleton nodes: a segment that
-    touches a skeleton elsewhere can run into any chunk.
+    touches a skeleton elsewhere can run into any chunk. An existing output is kept
+    only when its key matches ``counts_key`` (default ``far_counts_key(config)``).
     """
     cfg = normalize_config(config)
     if cfg["far_merge_distance"] <= 0:
         raise ValueError("--far needs far_merge_distance > 0 in the config")
     chunk_index, chunk_key = _resolve_chunk(cfg, chunk_index, chunk_key)
     output_path = partial_far_path(cfg, chunk_key)
-    if os.path.exists(output_path):
+    counts_key = far_counts_key(cfg) if counts_key is None else counts_key
+    if _far_is_current(output_path, counts_key):
         return output_path
-    skeleton, candidates, soma = _far_inputs(cfg)
+    skeleton, candidates, soma = _far_inputs(cfg, counts_key)
     seg_path = cfg["seg_path_format"] % tuple(chunk_key)
     print(f"computing far counts: {output_path}")
     seg = read_vol(seg_path, cfg["dataset"])
@@ -415,8 +507,8 @@ def run_far_chunk(config, chunk_index=None, chunk_key=None):
         soma=soma,
     )
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_path + ".tmp.h5"
-    write_segment_counts(tmp_path, ids, counts)
+    tmp_path = f"{output_path}.{socket.gethostname()}.{os.getpid()}.tmp.h5"
+    write_segment_counts(tmp_path, ids, counts, key=counts_key)
     os.replace(tmp_path, output_path)
     print(f"chunk {chunk_index} key={chunk_key} far segments={len(ids)} output={output_path}")
     return output_path
@@ -454,8 +546,13 @@ def run_chunk(config, chunk_index=None, chunk_key=None):
 
 
 def run_chunk_indices(config, chunk_indices, stage="lut"):
-    runner = run_far_chunk if stage == "far" else run_chunk
-    return [runner(config, chunk_index=index) for index in chunk_indices]
+    if stage == "far":
+        counts_key = far_counts_key(config)
+        return [
+            run_far_chunk(config, chunk_index=index, counts_key=counts_key)
+            for index in chunk_indices
+        ]
+    return [run_chunk(config, chunk_index=index) for index in chunk_indices]
 
 
 def _set_worker_thread_env():
@@ -568,14 +665,18 @@ def submit_sbatch(config, config_path=None, stage="lut"):
     return result
 
 
-def _missing_chunks(config, chunks=None, stage="lut"):
+def _missing_chunks(config, chunks=None, stage="lut", counts_key=None):
+    """Chunks without output; for the far stage, also those from other inputs."""
     cfg = normalize_config(config)
+    if stage == "far" and counts_key is None:
+        counts_key = far_counts_key(cfg)
     if chunks is None:
         chunks = build_chunk_list(cfg)
     missing = []
     for index, key in enumerate(chunks):
         path = partial_path(cfg, key, stage)
-        if not os.path.exists(path):
+        done = _far_is_current(path, counts_key) if stage == "far" else os.path.exists(path)
+        if not done:
             missing.append((index, key, path))
     return missing
 
@@ -610,9 +711,10 @@ def wait_for_completion(
     last_progress = started
     last_done = -1
     last_print = 0.0
+    counts_key = far_counts_key(cfg) if stage == "far" else None
 
     while True:
-        missing = _missing_chunks(cfg, chunks, stage=stage)
+        missing = _missing_chunks(cfg, chunks, stage=stage, counts_key=counts_key)
         done = total - len(missing)
         now = time.monotonic()
         if done != last_done:

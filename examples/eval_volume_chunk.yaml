@@ -8,6 +8,7 @@ eval_volume_chunk:
   x_range: "0,6,1"
   factor: [1, 2048, 2048]
 
+  # Vertices in segmentation voxels (also for a prebuilt gt_graph).
   gt_skeleton: /projects/weilab/dataset/zebrafinch/test_50_skeletons.h5
   workflow_root: results/eval_chunk_j0126
   merge_threshold: 50

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 from .erl import SkeletonScore, ERLScore, skel_to_erlgraph
+from .ids import common_id_dtype, isin_ids, offset_ids
 from .io import (
     load_skeletons,
     mkdir,
@@ -47,7 +48,7 @@ def compute_segment_lut_tile(seg, pts, seg_oset=0, pts_oset=None):
     if seg_oset is not None and np.any(np.asarray(seg_oset) != 0):
         if np.isscalar(seg_oset):
             if seg_oset != 0:
-                val[val > 0] += seg_oset
+                val = offset_ids(val, seg_oset)
         else:
             raise ValueError("compute_segment_lut_tile only supports scalar seg_oset")
     return ind, val
@@ -186,6 +187,8 @@ def _combine_lut_from_files(output_files, dry_run=False):
             ind, val = read_vol(output_file)
             if out is None:
                 out = np.zeros(ind.shape, dtype=val.dtype)
+            # Empty tiles are uint32 whatever the segmentation is; widen as needed.
+            out = out.astype(common_id_dtype([out.dtype, val.dtype]), copy=False)
             out[ind] = val
     return out
 
@@ -206,7 +209,7 @@ def compute_segment_lut(
     node_position,
     mask=None,
     chunk_num=1,
-    data_type=np.uint32,
+    data_type=None,
     segment_dataset=None,
     mask_dataset=None,
     num_workers: int = 1,
@@ -224,9 +227,8 @@ def compute_segment_lut(
     :param chunk_num: The parameter `chunk_num` is the number of chunks into which the volume is divided
     for reading. It is used in the `read_vol` function to specify which chunk to read, defaults to 1
     (optional)
-    :param data_type: The parameter `data_type` is the data type of the array used to store the node segment
-    lookup table. In this case, it is set to `np.uint32`, which means the array will store unsigned
-    32-bit integers
+    :param data_type: dtype of the node segment lookup table. Defaults to the dtype of the segmentation,
+    so that 64-bit segment ids are kept.
     :param num_workers: Number of worker processes for path-backed HDF5/Zarr inputs. Defaults to 1.
     :param mask_zrange: Optional half-open z range restricting mask voxels in segmentation coordinates.
     :return: a list of numpy arrays, where each array represents the node segment lookup table for a
@@ -272,7 +274,7 @@ def _try_pack_pair_keys(left, right):
     left_max = int(left_i.max())
     radix = right_max + 1
     max_int64 = np.iinfo(np.int64).max
-    if radix <= 0 or left_max > (max_int64 - right_max) // radix:
+    if radix <= 0 or radix > max_int64 or left_max > (max_int64 - right_max) // radix:
         return None, None
     return left_i * radix + right_i, radix
 
@@ -334,20 +336,22 @@ def _pair_keys(left, right):
     return keys, decode
 
 
-def _unique_pair_counts(left, right):
+def _unique_pair_counts(left, right, return_inverse=False):
     left = np.asarray(left)
     right = np.asarray(right)
     if left.size == 0:
-        return (
+        out = (
             np.zeros(0, dtype=np.int64),
             np.zeros(0, dtype=right.dtype if right.ndim > 0 else np.int64),
             np.zeros(0, dtype=np.int64),
         )
+        return out + (np.zeros(0, dtype=np.int64),) if return_inverse else out
 
     keys, decode = _pair_keys(left, right)
-    uniq, counts = np.unique(keys, return_counts=True)
+    uniq, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     left_u, right_u = decode(uniq)
-    return left_u, right_u, counts.astype(np.int64, copy=False)
+    out = (left_u, right_u, counts.astype(np.int64, copy=False))
+    return out + (inverse.reshape(-1),) if return_inverse else out
 
 
 def _sum_weights_by_pair(left, right, weights):
@@ -376,14 +380,6 @@ def _group_ptr_from_sorted_left(left_sorted, group_count):
     return np.searchsorted(left_sorted, search, side="left")
 
 
-def _skeletons_on_segments(big_pair_skel, big_pair_seg, segments):
-    if segments.size == 0 or big_pair_seg.size == 0:
-        return np.zeros(0, dtype=int)
-    # dtype must match big_pair_seg (see the np.isin note in step 3).
-    hit = np.isin(big_pair_seg, segments.astype(big_pair_seg.dtype, copy=False))
-    return np.unique(big_pair_skel[hit]).astype(int)
-
-
 def compute_erl_score(
     erl_graph,
     node_segment_lut,
@@ -403,8 +399,10 @@ def compute_erl_score(
        from every GT skeleton (``em_erl.far``); a segment with > ``merge_threshold``
        such voxels is a false merge.
 
-    For 2 and 3, a GT skeleton overlapping the segment by >= ``merge_threshold``
-    nodes loses every edge on that segment.
+    For 1, every GT skeleton touching the segment loses its edges on it. For 2 and
+    3, only a GT skeleton overlapping the segment by >= ``merge_threshold`` nodes
+    does. Blame is per (skeleton, segment) pair: losing one segment never costs a
+    skeleton its edges on another.
     """
     node_segment_lut = np.asarray(node_segment_lut)
     erl_score = ERLScore(erl_graph.skeleton_id, erl_graph.skeleton_len, verbose)
@@ -414,42 +412,37 @@ def compute_erl_score(
         erl_score.skeleton_score = [SkeletonScore() for _ in range(num_skeleton)]
 
     # 1. find merging segments among gt skeletons (vectorized pair counting)
-    pair_skel, pair_seg, pair_count = _unique_pair_counts(
+    pair_skel, pair_seg, pair_count, node_pair = _unique_pair_counts(
         erl_graph.node_skeleton_index,
         node_segment_lut,
+        return_inverse=True,
     )
     big_pair_mask = pair_count >= merge_threshold
     big_pair_skel = pair_skel[big_pair_mask]
     big_pair_seg = pair_seg[big_pair_mask]
     big_pair_count = pair_count[big_pair_mask]
 
-    seg_big, seg_big_counts = np.unique(big_pair_seg, return_counts=True)
+    # Segment 0 is background: omitted nodes of two skeletons are not a merge.
+    seg_big, seg_big_counts = np.unique(big_pair_seg[big_pair_seg != 0], return_counts=True)
     merged_segments = seg_big[seg_big_counts > 1]
-    merged_skeletons = np.unique(pair_skel[np.isin(pair_seg, merged_segments)]).astype(int)
-
-    # Build lookup sets for merged skeletons/segments
-    merged_segments_set = set(merged_segments.tolist()) if merged_segments.size > 0 else set()
-    is_merged_skeleton = np.zeros(num_skeleton, dtype=bool)
-    if merged_skeletons.size > 0:
-        is_merged_skeleton[merged_skeletons] = True
+    # pair_is_merged[p]: skeleton pair_skel[p] loses its edges on segment pair_seg[p]
+    pair_is_merged = isin_ids(pair_seg, merged_segments)
+    merged_skeletons = np.unique(pair_skel[pair_is_merged]).astype(int)
 
     # 2. find false merges with mask
     merged_mask = None
     merged_mask_skeletons = np.zeros(0, dtype=int)
-    merged_mask_set = set()
     if mask_segment_id is not None:
         mask_segment_id = np.asarray(mask_segment_id)
         mask_id, mask_count = np.unique(mask_segment_id, return_counts=True)
-        merged_mask = mask_id[mask_count > merge_threshold]
-        merged_mask_set = set(merged_mask.tolist()) if merged_mask.size > 0 else set()
-        merged_mask_skeletons = _skeletons_on_segments(big_pair_skel, big_pair_seg, merged_mask)
-        if merged_mask_skeletons.size > 0:
-            is_merged_skeleton[merged_mask_skeletons] = True
+        merged_mask = mask_id[(mask_count > merge_threshold) & (mask_id != 0)]
+        on_mask = big_pair_mask & isin_ids(pair_seg, merged_mask)
+        merged_mask_skeletons = np.unique(pair_skel[on_mask]).astype(int)
+        pair_is_merged |= on_mask
 
     # 2b. find false merges by distance from the gt skeletons
     merged_far = None
     merged_far_skeletons = np.zeros(0, dtype=int)
-    merged_far_set = set()
     if far_segment_counts is not None:
         far_id, far_count = far_segment_counts
         far_id = np.asarray(far_id)
@@ -457,13 +450,9 @@ def compute_erl_score(
         if far_id.shape != far_count.shape:
             raise ValueError("far_segment_counts ids and counts must have the same shape")
         merged_far = far_id[(far_count > merge_threshold) & (far_id != 0)]
-        merged_far_set = set(merged_far.tolist()) if merged_far.size > 0 else set()
-        merged_far_skeletons = _skeletons_on_segments(big_pair_skel, big_pair_seg, merged_far)
-        if merged_far_skeletons.size > 0:
-            is_merged_skeleton[merged_far_skeletons] = True
-
-    # Combine all merging segment IDs (skeleton-skeleton, mask and far merges)
-    all_merging_segments_set = merged_segments_set | merged_mask_set | merged_far_set
+        on_far = big_pair_mask & isin_ids(pair_seg, merged_far)
+        merged_far_skeletons = np.unique(pair_skel[on_far]).astype(int)
+        pair_is_merged |= on_far
 
     # 3. compute ERL for all edges
     edge_skel = erl_graph.edge_skeleton_index().astype(np.int64, copy=False)
@@ -476,30 +465,9 @@ def compute_erl_score(
         seg_u = node_segment_lut[edge_u_idx]
         seg_v = node_segment_lut[edge_v_idx]
 
-        # An edge is correct when:
-        # - both endpoints map to the same non-zero segment
-        # - the edge is NOT on a merging segment for a merged skeleton
-        same_nonzero = (seg_u == seg_v) & (seg_u != 0)
-
-        # Exclude edges on merging segments for merged skeletons
-        if all_merging_segments_set and np.any(is_merged_skeleton):
-            edge_is_merged_skel = is_merged_skeleton[edge_skel]
-            # dtype MUST match seg_u: np.isin's sort path (taken once the test
-            # array exceeds ~10 elements) concatenates the two arrays, and
-            # uint64 x int64 promotes to float64. Segment ids here reach 2**60,
-            # where float64 spacing is 256, so distinct ids collide and innocent
-            # edges get excluded. This bites at merge_threshold=0 (large merging
-            # set -> sort path) and hides at mt=50 (small set -> exact path).
-            merging_arr = np.fromiter(
-                all_merging_segments_set,
-                dtype=seg_u.dtype,
-                count=len(all_merging_segments_set),
-            )
-            edge_is_merging_seg = np.isin(seg_u, merging_arr)
-            exclude_mask = edge_is_merged_skel & edge_is_merging_seg
-            correct_edge_mask = same_nonzero & ~exclude_mask
-        else:
-            correct_edge_mask = same_nonzero
+        # An edge is correct when both endpoints map to the same non-zero segment
+        # and its skeleton does not lose that segment to a merge.
+        correct_edge_mask = (seg_u == seg_v) & (seg_u != 0) & ~pair_is_merged[node_pair[edge_u_idx]]
     else:
         edge_u_idx = np.zeros(0, dtype=np.int64)
         edge_v_idx = np.zeros(0, dtype=np.int64)
