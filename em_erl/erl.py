@@ -106,6 +106,16 @@ class ERLScore:
             print("-----------------")
 
 
+def floor_voxel(position):
+    """Voxel index of a voxel-unit position.
+
+    Graph coordinates are float32 physical values, so ``index * res / res`` can
+    land just under ``index``. The tolerance undoes that instead of moving the
+    node to the previous voxel.
+    """
+    return np.floor(np.asarray(position, dtype=np.float64) + 1e-3).astype(np.int64)
+
+
 @dataclass(slots=True)
 class ERLGraph:
     """Compact skeleton graph representation with flat edge arrays."""
@@ -207,8 +217,8 @@ class ERLGraph:
         if resolution is None:
             position = self.node_coords_zyx
         else:
-            position = self.node_coords_zyx / np.asarray(resolution)
-        return position.astype(int)
+            position = self.node_coords_zyx / np.asarray(resolution, dtype=np.float64)
+        return floor_voxel(position)
 
     @classmethod
     def from_npz(cls, input_file):

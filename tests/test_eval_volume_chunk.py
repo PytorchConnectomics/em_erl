@@ -196,9 +196,10 @@ def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
     from em_erl.far import SkeletonDistance, densify_skeleton_points, far_segment_counts
 
     cfg, volume = _make_chunk_fixture(tmp_path)
+    volume = _use_coherent_segments(cfg, volume)
     cfg = vec.build_config(
         config_data={"eval_volume_chunk": cfg},
-        overrides=["far_merge_distance=30", "resolution=10,4,4", "merge_threshold=0"],
+        overrides=["far_merge_distance=12", "resolution=10,4,4", "merge_threshold=0"],
     )
     assert cfg["resolution"] == [10.0, 4.0, 4.0]
     graph = vec.init_workflow(cfg)
@@ -219,7 +220,7 @@ def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
     expected_far = far_segment_counts(
         volume[3:9, 4:12, 5:15],
         cfg["resolution"],
-        30.0,
+        12.0,
         skeleton,
         candidate_ids=np.unique(lut),
         offset_zyx=(3, 4, 5),
@@ -228,6 +229,7 @@ def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
         vec.read_segment_counts(vec.partial_far_path(cfg, key))
         for key in vec.build_chunk_list(cfg)
     )
+    assert len(expected_far[0]) > 0
     np.testing.assert_array_equal(got_far[0], expected_far[0])
     np.testing.assert_array_equal(got_far[1], expected_far[1])
 
@@ -252,6 +254,7 @@ def test_far_stage_with_soma_mask_matches_monolithic(tmp_path):
     from em_erl.far import SomaMask, build_gt_target, far_segment_counts
 
     cfg, volume = _make_chunk_fixture(tmp_path)
+    volume = _use_coherent_segments(cfg, volume)
     # coarse soma mask (scale 3,4,5 = one chunk per mask voxel) over the volume
     mask = np.zeros((3, 3, 3), dtype=np.uint16)
     mask[2, 2, 2] = 5  # holds gt vertices [6, 8, 10] and [8, 11, 14]
@@ -298,5 +301,93 @@ def test_far_stage_with_soma_mask_matches_monolithic(tmp_path):
         offset_zyx=(3, 4, 5),
         soma=soma,
     )
+    assert len(expected[0]) > 0
     np.testing.assert_array_equal(got[0], expected[0])
     np.testing.assert_array_equal(got[1], expected[1])
+
+
+def _use_coherent_segments(cfg, volume, shift=0):
+    """Rewrite the chunks with four long segments, so that candidates have far voxels."""
+    _, yy, xx = np.indices(volume.shape)
+    volume = (1 + (yy // 6) % 2 + 2 * ((xx // 8) % 2)).astype(np.uint64) + np.uint64(shift)
+    factor = np.array(cfg["factor"])
+    for key in vec.build_chunk_list(cfg):
+        lo = np.array(key) * factor
+        chunk = volume[tuple(slice(a, b) for a, b in zip(lo, lo + factor))]
+        write_h5(cfg["seg_path_format"] % key, chunk)
+    return volume
+
+
+def _score_far(cfg):
+    vec.run_chunks_local(cfg, num_workers=1, stage="far")
+    vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+    return vec.accumulate_segment_counts(
+        vec.read_segment_counts(vec.partial_far_path(cfg, key))
+        for key in vec.build_chunk_list(cfg)
+    )
+
+
+def test_changed_settings_never_reuse_far_results(tmp_path):
+    base, volume = _make_chunk_fixture(tmp_path)
+    _use_coherent_segments(base, volume)
+
+    def config(*overrides):
+        return vec.build_config(
+            config_data={"eval_volume_chunk": base},
+            overrides=["resolution=10,4,4", "merge_threshold=0", *overrides],
+        )
+
+    near, wide = config("far_merge_distance=10"), config("far_merge_distance=25")
+    vec.init_workflow(near)
+    vec.run_chunks_local(near, num_workers=1)
+    vec.reduce_and_score(near, do_reduce=True)
+    first = _score_far(near)
+    paths = [vec.partial_far_path(near, key) for key in vec.build_chunk_list(near)]
+    stamps = [Path(p).stat().st_mtime_ns for p in paths]
+    _score_far(near)
+    assert [Path(p).stat().st_mtime_ns for p in paths] == stamps  # unchanged: reused
+
+    Path(paths[0]).write_bytes(b"")  # a broken file is recomputed, not fatal
+    np.testing.assert_array_equal(_score_far(near)[1], first[1])
+
+    with pytest.raises(FileNotFoundError, match="far counts incomplete"):
+        vec.reduce_and_score(wide, do_reduce=False, do_score=True)
+    assert _score_far(wide)[1].sum() < first[1].sum()
+
+    # A soma mask over the whole volume leaves nothing far.
+    mask_path = tmp_path / "soma.h5"
+    write_h5(str(mask_path), np.ones((9, 12, 15), dtype=np.uint8))
+    soma = config("far_merge_distance=10", f"soma_mask={mask_path}", "soma_min_hits=1")
+    assert len(_score_far(soma)[0]) == 0
+
+    # A different LUT means different candidates.
+    lut = vec.read_vol(vec.combined_lut_path(near))
+    write_h5(vec.combined_lut_path(near), np.zeros_like(lut))
+    assert len(_score_far(near)[0]) == 0
+
+
+def test_64_bit_ids_survive_the_chunked_workflow(tmp_path):
+    cfg, volume = _make_chunk_fixture(tmp_path)
+    volume = _use_coherent_segments(cfg, volume, shift=2**60)
+    cfg = vec.build_config(
+        config_data={"eval_volume_chunk": cfg},
+        overrides=["far_merge_distance=5", "resolution=10,4,4", "merge_threshold=0"],
+    )
+    graph = vec.init_workflow(cfg)
+    vec.run_chunks_local(cfg, num_workers=1)
+    lut, _ = vec.reduce_and_score(cfg, do_reduce=True)
+    pts = graph.get_nodes_position(None)
+    np.testing.assert_array_equal(lut, volume[tuple(pts.T)])
+    mono, _ = compute_segment_lut(volume, pts)
+    np.testing.assert_array_equal(mono, lut)
+    ids, _ = _score_far(cfg)
+    assert len(ids) > 0 and np.all(ids > 2**60)
+
+
+def test_file_stamp_sees_changes_inside_a_directory(tmp_path):
+    chunk = tmp_path / "soma.zarr" / "main" / "0.0.0"
+    chunk.parent.mkdir(parents=True)
+    chunk.write_bytes(b"a")
+    before = vec._file_stamp(str(tmp_path / "soma.zarr"))
+    chunk.write_bytes(b"ab")
+    assert vec._file_stamp(str(tmp_path / "soma.zarr")) != before

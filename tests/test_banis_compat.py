@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -7,15 +8,26 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from em_erl.erl import ERLGraph
+from em_erl.erl import ERLGraph, skel_to_erlgraph
 from em_erl.eval import compute_erl_score
 
 
-def _load_banis_metrics(monkeypatch):
-    """Load BANIS metrics against the local pure-Python funlib run_length module."""
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FUNLIB_ROOTS = [
+    Path(os.environ.get("FUNLIB_EVALUATE_ROOT", "/nonexistent")),
+    REPO_ROOT.parent / "segmentation" / "funlib.evaluate",
+    Path("/projects/weilab/weidf/lib/others/funlib.evaluate"),
+]
 
-    funlib_root = Path("/projects/weilab/weidf/lib/others/funlib.evaluate")
-    run_length_path = funlib_root / "funlib" / "evaluate" / "run_length.py"
+
+def _load_run_length():
+    """The reference funlib run_length module (pure Python, no build needed)."""
+    for funlib_root in FUNLIB_ROOTS:
+        run_length_path = funlib_root / "funlib" / "evaluate" / "run_length.py"
+        if run_length_path.exists():
+            break
+    else:
+        pytest.skip("no funlib.evaluate checkout; set FUNLIB_EVALUATE_ROOT")
     spec = importlib.util.spec_from_file_location(
         "funlib.evaluate.run_length",
         run_length_path,
@@ -23,6 +35,16 @@ def _load_banis_metrics(monkeypatch):
     run_length = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(run_length)
+    return funlib_root, run_length
+
+
+def _load_banis_metrics(monkeypatch):
+    """Load BANIS metrics against the local pure-Python funlib run_length module."""
+
+    metrics_path = REPO_ROOT.parent / "banis" / "metrics.py"
+    if not metrics_path.exists():
+        pytest.skip(f"no BANIS checkout at {metrics_path.parent}")
+    funlib_root, run_length = _load_run_length()
 
     funlib_mod = types.ModuleType("funlib")
     evaluate_mod = types.ModuleType("funlib.evaluate")
@@ -39,7 +61,6 @@ def _load_banis_metrics(monkeypatch):
     monkeypatch.setitem(sys.modules, "funlib.evaluate.run_length", run_length)
     monkeypatch.setitem(sys.modules, "numpy_groupies", numpy_groupies_mod)
 
-    metrics_path = Path(__file__).resolve().parents[2] / "banis" / "metrics.py"
     spec = importlib.util.spec_from_file_location("banis_metrics_for_erl_test", metrics_path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -143,3 +164,42 @@ def test_em_erl_nerl_matches_banis_adapted_erl(monkeypatch):
     assert em_erl == pytest.approx(banis_erl)
     assert em_max_erl == pytest.approx(banis_max_erl)
     assert em_nerl == pytest.approx(banis_nerl)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_erl_matches_funlib_expected_run_length(seed):
+    """Random branched skeletons with splits, merges and omitted nodes."""
+    _, run_length = _load_run_length()
+    rng = np.random.default_rng(seed)
+    skeletons, nx_graph, offset = {}, nx.Graph(), 0
+    for skeleton_id in range(1, 13):
+        num = int(rng.integers(2, 30))
+        vertices = rng.integers(0, 500, size=(num, 3))
+        edges = np.array([[rng.integers(0, i), i] for i in range(1, num)])
+        skeletons[skeleton_id] = types.SimpleNamespace(vertices=vertices, edges=edges)
+        for i, (z, y, x) in enumerate(vertices.tolist()):
+            nx_graph.add_node(offset + i, id=skeleton_id, z=z, y=y, x=x)
+        nx_graph.add_edges_from((edges + offset).tolist())
+        offset += num
+    graph = skel_to_erlgraph(skeletons)
+
+    # Mostly one segment per skeleton, ids beyond float64 precision.
+    base = 2**60
+    lut = graph.node_skeleton_index.astype(np.uint64) + np.uint64(base)
+    split = rng.random(offset) < 0.2
+    lut[split] = rng.integers(base + 100, base + 140, size=int(split.sum()), dtype=np.uint64)
+    lut[rng.random(offset) < 0.05] = 0
+
+    expected, stats = run_length.expected_run_length(
+        nx_graph,
+        "id",
+        "length",
+        dict(enumerate(lut.tolist())),
+        skeleton_position_attributes=["z", "y", "x"],
+        return_merge_split_stats=True,
+    )
+    assert stats["merge_stats"] and stats["split_stats"]
+    score = compute_erl_score(graph, lut, None, merge_threshold=1)
+    score.compute_erl()
+    assert expected > 0
+    assert score.erl[0] == pytest.approx(expected, rel=1e-5)

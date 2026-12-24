@@ -87,7 +87,9 @@ def run_volume_eval(
                 f"cell bodies hit by the gt skeleton (>= {soma_min_hits} voxel samples): "
                 f"{len(ids)} {dict(zip(ids.tolist(), hits.tolist()))}"
             )
-        skeleton = build_gt_target(gt_graph, gt_resolution, soma=soma)
+        skeleton = build_gt_target(
+            gt_graph, gt_resolution, soma=soma, distance=far_merge_distance
+        )
         far_counts = far_segment_counts_volume(
             pred_seg,
             gt_resolution,

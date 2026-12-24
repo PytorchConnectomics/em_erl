@@ -6,6 +6,7 @@ from multiprocessing import shared_memory
 
 import numpy as np
 
+from .ids import isin_ids
 from .io import read_vol
 
 
@@ -38,6 +39,12 @@ class VolumeSource:
 
     def read_slab(self, z0: int, z1: int) -> np.ndarray:
         raise NotImplementedError
+
+    def read_block(self, lo, hi) -> np.ndarray:
+        """Voxels ``[lo, hi)`` (zyx corners inside the volume)."""
+        return self.read_slab(int(lo[0]), int(hi[0]))[
+            :, int(lo[1]) : int(hi[1]), int(lo[2]) : int(hi[2])
+        ]
 
     def sample_points(self, points_zyx: np.ndarray) -> np.ndarray:
         if points_zyx.size == 0:
@@ -151,6 +158,9 @@ class H5VolumeSource(VolumeSource):
     def read_slab(self, z0, z1):
         return np.asarray(self._ds[z0:z1])
 
+    def read_block(self, lo, hi):
+        return np.asarray(self._ds[tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))])
+
     def close(self):
         self._fid.close()
 
@@ -175,6 +185,9 @@ class ZarrVolumeSource(VolumeSource):
 
     def read_slab(self, z0, z1):
         return np.asarray(self._ds[z0:z1])
+
+    def read_block(self, lo, hi):
+        return np.asarray(self._ds[tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))])
 
 
 def open_volume_source(volume, dataset=None) -> VolumeSource:
@@ -232,7 +245,7 @@ def _filter_mask_segment_ids(mask_segment_chunks, node_lut, dtype):
     if mask_segment_chunks:
         mask_segment_id = np.concatenate(mask_segment_chunks)
         used_segment_ids = np.unique(node_lut)
-        return mask_segment_id[np.isin(mask_segment_id, used_segment_ids)]
+        return mask_segment_id[isin_ids(mask_segment_id, used_segment_ids)]
     return np.zeros(0, dtype=dtype)
 
 
@@ -241,12 +254,14 @@ def sample_segment_lut_from_sources(
     node_position_zyx,
     mask_source: VolumeSource | None = None,
     chunk_num: int = 1,
-    data_type=np.uint32,
+    data_type=None,
     mask_zrange: tuple[int, int] | None = None,
 ):
     node_position = np.asarray(node_position_zyx, dtype=np.int64)
     if node_position.ndim != 2 or node_position.shape[1] != 3:
         raise ValueError("node_position must have shape [N, 3]")
+    if data_type is None:
+        data_type = segment_source.dtype
     if len(node_position) == 0:
         empty_mask = None if mask_source is None else np.zeros(0, dtype=segment_source.dtype)
         return np.zeros(0, dtype=data_type), empty_mask
@@ -340,7 +355,7 @@ def _sample_segment_lut_serial(
     node_position_zyx,
     mask=None,
     chunk_num: int = 1,
-    data_type=np.uint32,
+    data_type=None,
     segment_dataset=None,
     mask_dataset=None,
     mask_zrange: tuple[int, int] | None = None,
@@ -363,7 +378,7 @@ def sample_segment_lut(
     node_position_zyx,
     mask=None,
     chunk_num: int = 1,
-    data_type=np.uint32,
+    data_type=None,
     segment_dataset=None,
     mask_dataset=None,
     num_workers: int = 1,
@@ -385,7 +400,6 @@ def sample_segment_lut(
     if node_position.ndim != 2 or node_position.shape[1] != 3:
         raise ValueError("node_position must have shape [N, 3]")
 
-    data_dtype = np.dtype(data_type)
     with ExitStack() as stack:
         segment_parallel = stack.enter_context(
             _parallel_volume_context(segment, dataset=segment_dataset)
@@ -410,6 +424,7 @@ def sample_segment_lut(
         with open_volume_source(segment_spec, dataset=segment_dataset) as seg_source:
             total_z = int(seg_source.shape[0])
             segment_dtype = np.dtype(seg_source.dtype)
+        data_dtype = segment_dtype if data_type is None else np.dtype(data_type)
 
         if len(node_position) == 0:
             empty_mask = None if mask is None else np.zeros(0, dtype=segment_dtype)
