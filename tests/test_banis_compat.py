@@ -189,6 +189,11 @@ def test_erl_matches_funlib_expected_run_length(seed):
     split = rng.random(offset) < 0.2
     lut[split] = rng.integers(base + 100, base + 140, size=int(split.sum()), dtype=np.uint64)
     lut[rng.random(offset) < 0.05] = 0
+    # Skeletons 1 and 2 run together: whole edges lie on a merging segment.
+    joined = (graph.node_skeleton_index < 2) & (rng.random(offset) < 0.7)
+    lut[joined] = base + 200
+    same = lut[graph.edge_u] == lut[graph.edge_v]
+    assert np.any(same & (lut[graph.edge_u] == base + 200))
 
     expected, stats = run_length.expected_run_length(
         nx_graph,

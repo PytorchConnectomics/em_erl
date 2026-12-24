@@ -1,5 +1,7 @@
 import os
 import pickle
+import socket
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,20 @@ def mkdir(foldername, opt=""):
         folder.mkdir(parents=True, exist_ok=True)
     elif not folder.exists():
         folder.mkdir()
+
+
+def write_atomic(path, write):
+    """Call ``write(tmp_path)``, then move the result to ``path`` in one step."""
+    mkdir(path, "parent")
+    stem, suffix = os.path.splitext(str(path))
+    owner = f"{socket.gethostname()}.{os.getpid()}.{threading.get_ident()}"
+    tmp = f"{stem}.{owner}.tmp{suffix}"
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _as_path_str(filename):
@@ -187,12 +203,33 @@ def _normalize_dataset_arg(dataset):
     return [dataset], False
 
 
-def read_h5(filename, dataset=None):
-    """Read one or more datasets from an HDF5 file."""
+class StaleFileError(ValueError):
+    """A file was computed from other inputs than the current ones."""
+
+
+def read_h5_key(filename):
+    """``key`` given to ``write_h5``; "" without one or if the file is unreadable."""
+    import h5py
+
+    try:
+        with h5py.File(filename, "r") as fid:
+            return str(fid.attrs.get("key", ""))
+    except OSError:
+        return ""
+
+
+def read_h5(filename, dataset=None, key=None):
+    """Read one or more datasets from an HDF5 file.
+
+    With ``key``, raise ``StaleFileError`` unless the file was written with it; key
+    and data come from the same open file, so a concurrent writer cannot mix them.
+    """
     import h5py
 
     req_datasets, explicit_list = _normalize_dataset_arg(dataset)
     with h5py.File(filename, "r") as fid:
+        if key is not None and str(fid.attrs.get("key", "")) != key:
+            raise StaleFileError(f"{filename} was computed from other inputs")
         if req_datasets is None:
             req_datasets = list(fid.keys())
             explicit_list = len(req_datasets) != 1
@@ -263,12 +300,17 @@ def _default_h5_dataset_names(num_items):
     return [f"key{i:0{digits}d}" for i in range(num_items)]
 
 
-def write_h5(filename, data, dataset="main"):
-    """Write one array or multiple arrays to an HDF5 file with gzip compression."""
+def write_h5(filename, data, dataset="main", key=None):
+    """Write one array or multiple arrays to an HDF5 file with gzip compression.
+
+    ``key`` names the inputs the data was computed from (see ``read_h5``).
+    """
     import h5py
 
     mkdir(filename, "parent")
     with h5py.File(filename, "w") as fid:
+        if key is not None:
+            fid.attrs["key"] = key
         if isinstance(data, list):
             arrays = [np.asarray(x) for x in data]
             if isinstance(dataset, (list, tuple)):

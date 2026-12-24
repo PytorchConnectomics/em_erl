@@ -170,7 +170,7 @@ class ZarrVolumeSource(VolumeSource):
         import zarr
 
         node = zarr.open(path, mode="r")
-        if isinstance(node, zarr.hierarchy.Group):
+        if not hasattr(node, "shape"):  # a group; zarr 2 and 3 name its class differently
             self._group = node
             self._dataset_name = _resolve_dataset_name_zarr(node, dataset)
             self._ds = node[self._dataset_name]
@@ -233,6 +233,17 @@ def iter_z_chunks(total_z: int, chunk_num: int):
             yield z0, z1
 
 
+def _z_ordered_inside(node_position, shape):
+    """Indices of the nodes inside the volume, sorted by z; the others stay segment 0."""
+    inside = np.flatnonzero(np.all((node_position >= 0) & (node_position < shape), axis=1))
+    if len(inside) < len(node_position):
+        print(
+            f"{len(node_position) - len(inside)}/{len(node_position)} nodes are outside "
+            "the volume and left as segment 0"
+        )
+    return inside[np.argsort(node_position[inside, 0], kind="mergesort")]
+
+
 def _mask_z_intersection(z0: int, z1: int, mask_zrange):
     if mask_zrange is None:
         return z0, z1
@@ -267,7 +278,7 @@ def sample_segment_lut_from_sources(
         return np.zeros(0, dtype=data_type), empty_mask
 
     node_lut = np.zeros(len(node_position), dtype=data_type)
-    order = np.argsort(node_position[:, 0], kind="mergesort")
+    order = _z_ordered_inside(node_position, segment_source.shape)
     z_sorted = node_position[order, 0]
     mask_segment_chunks = [] if mask_source is not None else None
 
@@ -422,7 +433,8 @@ def sample_segment_lut(
         )
 
         with open_volume_source(segment_spec, dataset=segment_dataset) as seg_source:
-            total_z = int(seg_source.shape[0])
+            volume_shape = tuple(seg_source.shape)
+            total_z = int(volume_shape[0])
             segment_dtype = np.dtype(seg_source.dtype)
         data_dtype = segment_dtype if data_type is None else np.dtype(data_type)
 
@@ -432,7 +444,7 @@ def sample_segment_lut(
 
         effective_chunk_num = num_workers if chunk_num <= 1 else chunk_num
         node_lut = np.zeros(len(node_position), dtype=data_dtype)
-        order = np.argsort(node_position[:, 0], kind="mergesort")
+        order = _z_ordered_inside(node_position, volume_shape)
         z_sorted = node_position[order, 0]
         specs = []
 
