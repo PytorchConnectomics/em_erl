@@ -87,8 +87,11 @@ def skeleton_voxel_samples(graph, coord_resolution=None):
 class SkeletonDistance:
     """Nearest-skeleton distance queries in physical units."""
 
-    def __init__(self, points_zyx):
+    def __init__(self, points_zyx, workers=-1):
         from scipy.spatial import cKDTree
+
+        # cKDTree query threads; set 1 when running one process per core.
+        self.workers = workers
 
         points = np.asarray(points_zyx, dtype=np.float64).reshape(-1, 3)
         self.num_points = len(points)
@@ -103,7 +106,7 @@ class SkeletonDistance:
             return np.zeros(len(coords), dtype=bool)
         # distance_upper_bound is exclusive; pad it so `d == distance` is found.
         bound = np.nextafter(float(distance), np.inf)
-        d, _ = self._tree.query(coords, k=1, distance_upper_bound=bound, workers=-1)
+        d, _ = self._tree.query(coords, k=1, distance_upper_bound=bound, workers=self.workers)
         return d <= distance
 
 
