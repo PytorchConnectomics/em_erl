@@ -3,12 +3,15 @@ from pathlib import Path
 
 import numpy as np
 from .erl import SkeletonScore, ERLScore, skel_to_erlgraph
-from .ids import common_id_dtype, isin_ids, offset_ids
+from .ids import as_ids, common_id_dtype, isin_ids, offset_ids
 from .io import (
     load_skeletons,
     mkdir,
     open_seg_cloudvolume,
+    read_h5,
+    read_h5_key,
     read_vol,
+    write_atomic,
     write_h5,
     write_pkl,
 )
@@ -24,27 +27,16 @@ def compute_segment_lut_tile(seg, pts, seg_oset=0, pts_oset=None):
     Returns a boolean mask over `pts` and the sampled segment ids for points inside the tile.
     """
     pts = np.asarray(pts)
-    if pts_oset is None:
-        pts_oset = np.array([0, 0, 0], dtype=int)
-    else:
-        pts_oset = np.asarray(pts_oset, dtype=int)
     if pts.size == 0:
         return np.zeros(0, dtype=bool), np.zeros(0, dtype=seg.dtype)
-    sz = seg.shape
-    ind = np.ones(pts.shape[0], dtype=bool)
-    if pts_oset[0] > -1:
-        ind &= (pts[:, 0] >= pts_oset[0]) & (pts[:, 0] < pts_oset[0] + sz[0])
-    if pts_oset[1] > -1:
-        ind &= (pts[:, 1] >= pts_oset[1]) & (pts[:, 1] < pts_oset[1] + sz[1])
-    if pts_oset[2] > -1:
-        ind &= (pts[:, 2] >= pts_oset[2]) & (pts[:, 2] < pts_oset[2] + sz[2])
+    start = np.zeros(3, dtype=np.int64)
+    if pts_oset is not None:
+        start = np.maximum(np.asarray(pts_oset, dtype=np.int64), 0)
+    local = pts.astype(np.int64) - start
+    ind = np.all((local >= 0) & (local < seg.shape), axis=1)
     if not np.any(ind):
         return ind, np.zeros(0, dtype=seg.dtype)
-    val = seg[
-        pts[ind, 0] - pts_oset[0],
-        pts[ind, 1] - pts_oset[1],
-        pts[ind, 2] - pts_oset[2],
-    ].copy()
+    val = seg[tuple(local[ind].T)]
     if seg_oset is not None and np.any(np.asarray(seg_oset) != 0):
         if np.isscalar(seg_oset):
             if seg_oset != 0:
@@ -54,20 +46,19 @@ def compute_segment_lut_tile(seg, pts, seg_oset=0, pts_oset=None):
     return ind, val
 
 
-def _write_tile_lut(output_file, point_count, selected_point_indices, values):
+def _write_tile_lut(output_file, point_count, selected_point_indices, values, key=None):
+    # The file holds a mask in node order, so the values must be in node order too.
+    selected = np.asarray(selected_point_indices, dtype=np.int64)
     ind = np.zeros(point_count, dtype=bool)
-    if len(selected_point_indices) > 0:
-        ind[np.asarray(selected_point_indices, dtype=np.int64)] = True
-    write_h5(output_file, [ind, np.asarray(values)], ["ind", "val"])
-
-
-def _empty_tile_lut(output_file, point_count, value_dtype=np.uint32):
-    _write_tile_lut(
-        output_file=output_file,
-        point_count=point_count,
-        selected_point_indices=np.zeros(0, dtype=np.int64),
-        values=np.zeros(0, dtype=value_dtype),
+    ind[selected] = True
+    values = np.asarray(values)[np.argsort(selected)]
+    write_atomic(
+        output_file, lambda path: write_h5(path, [ind, values], ["ind", "val"], key=key)
     )
+
+
+def _empty_tile_lut(output_file, point_count, value_dtype=np.uint32, key=None):
+    _write_tile_lut(output_file, point_count, [], np.zeros(0, dtype=value_dtype), key=key)
 
 
 def _prepare_z_lookup(pts):
@@ -92,21 +83,26 @@ def _resolve_seg_offset(seg_oset, idx=None):
 
 
 def _prebin_points_by_yx(pts, factor):
+    """Point indices per (y, x) tile key, sorted by z.
+
+    An axis with factor 1 has voxel starts as keys and an unknown tile size, so its
+    points all go to bin 0.
+    """
     factor = np.asarray(factor, dtype=int)
     if factor.shape != (3,):
         raise ValueError("factor must be length-3")
     if factor[1] <= 0 or factor[2] <= 0:
         raise ValueError("factor[1] and factor[2] must be positive")
-    y_bin = np.floor_divide(pts[:, 1], factor[1]).astype(int)
-    x_bin = np.floor_divide(pts[:, 2], factor[2]).astype(int)
+    yx = np.where(factor[1:] > 1, np.floor_divide(pts[:, 1:], factor[1:]), 0).astype(int)
     bins = {}
-    for idx, key in enumerate(zip(y_bin, x_bin)):
+    for idx, key in enumerate(map(tuple, yx.tolist())):
         bins.setdefault(key, []).append(idx)
     for key, indices in bins.items():
         arr = np.asarray(indices, dtype=np.int64)
         z_order = np.argsort(pts[arr, 0], kind="mergesort")
         bins[key] = arr[z_order]
     return bins
+
 
 def compute_segment_lut_tile_z(
     seg_path_format, zran, pts, output_path_format, factor=1, dataset=None, seg_oset=0
@@ -136,47 +132,59 @@ def compute_segment_lut_tile_z(
         _write_tile_lut(sn, point_count, candidate_idx[local_ind], val)
 
 def compute_segment_lut_tile_zyx(
-    seg_path_format, zran, yran, xran, pts, output_path_format, factor=None, dataset=None, seg_oset=0
+    seg_path_format,
+    zran,
+    yran,
+    xran,
+    pts,
+    output_path_format,
+    factor=None,
+    dataset=None,
+    seg_oset=0,
+    key=None,
 ):
+    """Write the partial LUT of every tile.
+
+    Tile ``k`` starts at voxel ``k * factor``. In y and x it owns ``factor`` voxels, or
+    its whole extent where ``factor`` is 1 (keys are voxel starts).
+
+    :param key: string naming the inputs. An existing file is kept only if it has the
+        same key; without ``key``, any existing file is kept.
+    """
     if factor is None:
         factor = [1, 2048, 2048]
     factor = np.asarray(factor, dtype=int)
     pts = np.asarray(pts)
     point_count = len(pts)
     yx_bins = _prebin_points_by_yx(pts, factor)
+    binned = factor[1:] > 1
     for z in zran:
-        mkdir(output_path_format % (z, 0, 0), "parent")
         for y in yran:
             for x in xran:
                 sn = output_path_format % (z, y, x)
-                if os.path.exists(sn):
+                if os.path.exists(sn) and (key is None or read_h5_key(sn) == key):
                     continue
 
-                candidate_idx = yx_bins.get((int(y), int(x)))
-                if candidate_idx is None or len(candidate_idx) == 0:
-                    _empty_tile_lut(sn, point_count)
+                start = np.array([z, y, x], dtype=np.int64) * factor
+                bin_key = tuple(np.where(binned, [y, x], 0).tolist())
+                candidate_idx = yx_bins.get(bin_key, np.zeros(0, dtype=np.int64))
+                # Nodes before the tile cannot be in it; skip reading if none is left.
+                candidate_idx = candidate_idx[np.all(pts[candidate_idx] >= start, axis=1)]
+                if len(candidate_idx) == 0:
+                    _empty_tile_lut(sn, point_count, key=key)
                     continue
 
                 print(f"computing: {sn}")
                 seg = read_vol(seg_path_format % (z, y, x), dataset)
-                z0 = int(z * factor[0])
-                z1 = z0 + int(seg.shape[0])
-                z_vals = pts[candidate_idx, 0]
-                lo = int(np.searchsorted(z_vals, z0, side="left"))
-                hi = int(np.searchsorted(z_vals, z1, side="left"))
-                if hi <= lo:
-                    _empty_tile_lut(sn, point_count, value_dtype=seg.dtype)
-                    continue
-                candidate_z_idx = candidate_idx[lo:hi]
                 local_ind, val = compute_segment_lut_tile(
                     seg,
-                    pts[candidate_z_idx],
+                    pts[candidate_idx],
                     seg_oset=_resolve_seg_offset(seg_oset),
-                    pts_oset=np.array([z, y, x]) * factor,
+                    pts_oset=start,
                 )
-                _write_tile_lut(sn, point_count, candidate_z_idx[local_ind], val)
+                _write_tile_lut(sn, point_count, candidate_idx[local_ind], val, key=key)
 
-def _combine_lut_from_files(output_files, dry_run=False):
+def _combine_lut_from_files(output_files, dry_run=False, key=None):
     """Combine LUT results from a list of file paths."""
     out = None
     for output_file in output_files:
@@ -184,7 +192,7 @@ def _combine_lut_from_files(output_files, dry_run=False):
             if not os.path.exists(output_file):
                 raise FileNotFoundError(f"File not exists: {output_file}")
         else:
-            ind, val = read_vol(output_file)
+            ind, val = read_h5(output_file, ["ind", "val"], key=key)
             if out is None:
                 out = np.zeros(ind.shape, dtype=val.dtype)
             # Empty tiles are uint32 whatever the segmentation is; widen as needed.
@@ -199,9 +207,9 @@ def combine_segment_lut_tile_z(filename_format, zran, dry_run=False):
     files = [filename_format % z for z in zran]
     return _combine_lut_from_files(files, dry_run)
 
-def combine_segment_lut_tile_zyx(zran, yran, xran, output_path_format, dry_run=False):
+def combine_segment_lut_tile_zyx(zran, yran, xran, output_path_format, dry_run=False, key=None):
     files = [output_path_format % (z, y, x) for z in zran for y in yran for x in xran]
-    return _combine_lut_from_files(files, dry_run)
+    return _combine_lut_from_files(files, dry_run, key)
 
 
 def compute_segment_lut(
@@ -404,7 +412,7 @@ def compute_erl_score(
     does. Blame is per (skeleton, segment) pair: losing one segment never costs a
     skeleton its edges on another.
     """
-    node_segment_lut = np.asarray(node_segment_lut)
+    node_segment_lut = as_ids(node_segment_lut)
     erl_score = ERLScore(erl_graph.skeleton_id, erl_graph.skeleton_len, verbose)
     num_skeleton = len(erl_graph.skeleton_id)
     erl_score.skeleton_erl = np.zeros(num_skeleton, dtype=np.float64)
@@ -433,7 +441,7 @@ def compute_erl_score(
     merged_mask = None
     merged_mask_skeletons = np.zeros(0, dtype=int)
     if mask_segment_id is not None:
-        mask_segment_id = np.asarray(mask_segment_id)
+        mask_segment_id = as_ids(mask_segment_id)
         mask_id, mask_count = np.unique(mask_segment_id, return_counts=True)
         merged_mask = mask_id[(mask_count > merge_threshold) & (mask_id != 0)]
         on_mask = big_pair_mask & isin_ids(pair_seg, merged_mask)
@@ -445,7 +453,7 @@ def compute_erl_score(
     merged_far_skeletons = np.zeros(0, dtype=int)
     if far_segment_counts is not None:
         far_id, far_count = far_segment_counts
-        far_id = np.asarray(far_id)
+        far_id = as_ids(far_id)
         far_count = np.asarray(far_count)
         if far_id.shape != far_count.shape:
             raise ValueError("far_segment_counts ids and counts must have the same shape")

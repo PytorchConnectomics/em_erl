@@ -1,10 +1,15 @@
 import itertools
+import os
 from pathlib import Path
+import shlex
+import shutil
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
 import pytest
 
+from em_erl.erl import skel_to_erlgraph
 from em_erl.eval import compute_segment_lut, score_graph_with_lut
 from em_erl.io import write_h5
 from examples import eval_volume_chunk as vec
@@ -139,9 +144,8 @@ def test_chunk_index_key_roundtrip_and_single_chunk_output(tmp_path):
 
 def test_wait_complete_and_stall_reports_missing_chunk(tmp_path):
     cfg, _ = _make_chunk_fixture(tmp_path)
-    expected_paths = vec.expected_partial_lut_paths(cfg)
-    for path in expected_paths:
-        write_h5(path, np.zeros(1, dtype=np.uint8))
+    vec.init_workflow(cfg)
+    vec.run_chunks_local(cfg, num_workers=1)
 
     assert vec.wait_for_completion(cfg, stall_timeout=0.05, poll_interval=0.01)
 
@@ -193,7 +197,7 @@ def test_config_block_and_overrides_are_normalized(tmp_path):
 
 @pytest.mark.parametrize("num_workers", [1, 2])
 def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
-    from em_erl.far import SkeletonDistance, densify_skeleton_points, far_segment_counts
+    from em_erl.far import build_gt_target, far_segment_counts
 
     cfg, volume = _make_chunk_fixture(tmp_path)
     volume = _use_coherent_segments(cfg, volume)
@@ -214,8 +218,8 @@ def test_far_stage_matches_monolithic_far_counts(tmp_path, num_workers):
     _, chunk_score = vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
 
     # The chunks tile volume[3:9, 4:12, 5:15].
-    skeleton = SkeletonDistance(
-        densify_skeleton_points(graph, spacing=4.0, coord_resolution=cfg["resolution"])
+    skeleton = build_gt_target(
+        graph, cfg["resolution"], coord_resolution=cfg["resolution"], distance=12.0
     )
     expected_far = far_segment_counts(
         volume[3:9, 4:12, 5:15],
@@ -296,7 +300,9 @@ def test_far_stage_with_soma_mask_matches_monolithic(tmp_path):
         volume[3:9, 4:12, 5:15],
         (1, 1, 1),
         2.0,
-        build_gt_target(graph, (1, 1, 1), coord_resolution=(1, 1, 1), soma=soma),
+        build_gt_target(
+            graph, (1, 1, 1), coord_resolution=(1, 1, 1), soma=soma, distance=2.0
+        ),
         candidate_ids=np.unique(lut),
         offset_zyx=(3, 4, 5),
         soma=soma,
@@ -362,7 +368,8 @@ def test_changed_settings_never_reuse_far_results(tmp_path):
 
     # A different LUT means different candidates.
     lut = vec.read_vol(vec.combined_lut_path(near))
-    write_h5(vec.combined_lut_path(near), np.zeros_like(lut))
+    key = vec.read_h5_key(vec.combined_lut_path(near))
+    write_h5(vec.combined_lut_path(near), np.zeros_like(lut), key=key)
     assert len(_score_far(near)[0]) == 0
 
 
@@ -391,3 +398,311 @@ def test_file_stamp_sees_changes_inside_a_directory(tmp_path):
     before = vec._file_stamp(str(tmp_path / "soma.zarr"))
     chunk.write_bytes(b"ab")
     assert vec._file_stamp(str(tmp_path / "soma.zarr")) != before
+
+
+def _shuffled_workflow(tmp_path, **settings):
+    """Skeletons whose nodes are in random order, on an isotropic unit-size volume.
+
+    Returns the config, the volume and the path of the volume in one file.
+    """
+    rng = np.random.default_rng(0)
+    volume = np.ones((8, 24, 48), dtype=np.uint64)
+    volume[:, 8:16], volume[:, 16:] = 2, 3
+    volume += np.uint64(2**60)
+    volume[:, :, 24:] = 0
+    volume[:, :, 36:] = 2**60 + 2  # away from every skeleton: a far merge
+    skeletons = {}
+    for i, y in enumerate((3, 11, 19), start=1):
+        line = np.stack([np.arange(16) // 2, np.full(16, y), np.arange(4, 20)], axis=1)
+        order = rng.permutation(16)
+        rank = np.argsort(order)
+        edges = np.stack([rank[:-1], rank[1:]], axis=1)
+        skeletons[i] = SimpleNamespace(vertices=line[order], edges=edges)
+    graph = skel_to_erlgraph(skeletons)
+    graph.save_npz(tmp_path / "gt.npz")
+    seg_path_format = str(tmp_path / "seg" / "%d_%d_%d.h5")
+    for z, y, x in itertools.product(range(2), repeat=3):
+        tile = volume[4 * z : 4 * z + 4, 12 * y : 12 * y + 12, 24 * x : 24 * x + 24]
+        write_h5(seg_path_format % (z, y, x), tile)
+    whole = tmp_path / "whole.h5"
+    write_h5(whole, volume)
+    cfg = {
+        "seg_path_format": seg_path_format,
+        "z_range": [0, 1],
+        "y_range": [0, 1],
+        "x_range": [0, 1],
+        "factor": [4, 12, 24],
+        "gt_graph": str(tmp_path / "gt.npz"),
+        "workflow_root": str(tmp_path / "workflow"),
+        "merge_threshold": 0,
+        "far_merge_distance": 10,
+        "resolution": [1, 1, 1],
+        **settings,
+    }
+    return vec.normalize_config(cfg), volume, whole
+
+
+def _run_all(cfg, init=True):
+    if init:
+        vec.init_workflow(cfg)
+    vec.run_chunks_local(cfg)
+    vec.reduce_and_score(cfg)
+    vec.run_chunks_local(cfg, stage="far")
+    return vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+
+
+def test_shuffled_nodes_score_like_the_monolithic_evaluation(tmp_path):
+    from examples.eval_volume import run_volume_eval
+
+    cfg, volume, whole = _shuffled_workflow(tmp_path)
+    lut, score = _run_all(cfg)
+    pts = np.load(cfg["gt_graph"])["node_coords_zyx"].astype(int)
+    np.testing.assert_array_equal(lut, volume[tuple(pts.T)])
+    mono = run_volume_eval(
+        str(whole), cfg["gt_graph"], cfg["resolution"], far_merge_distance=10, verbose=True
+    )
+    assert mono.merged_far.tolist() == [2**60 + 2]
+    np.testing.assert_allclose(score.skeleton_erl, mono.skeleton_erl)
+    assert np.count_nonzero(score.skeleton_erl) == 2
+
+
+def test_lut_files_without_the_current_key_are_not_used(tmp_path):
+    cfg, volume, _ = _shuffled_workflow(tmp_path)
+    graph = vec.init_workflow(cfg)
+    # What the version before the node order fix left behind: values, but no key.
+    for path in vec.expected_partial_lut_paths(cfg):
+        write_h5(path, [np.ones(graph.num_nodes, bool), np.full(graph.num_nodes, 9)], ["ind", "val"])
+    write_h5(vec.combined_lut_path(cfg), np.full(graph.num_nodes, 9))
+    with pytest.raises(FileNotFoundError, match="out of date"):
+        vec.reduce_and_score(cfg)
+    for action in (
+        lambda: vec.reduce_and_score(cfg, do_reduce=False, do_score=True),
+        lambda: vec.run_far_chunk(cfg, chunk_index=0),
+    ):
+        with pytest.raises(ValueError, match="--reduce again"):
+            action()
+    lut, _ = _run_all(cfg, init=False)
+    assert set(lut.tolist()) == {2**60 + 1, 2**60 + 2, 2**60 + 3}
+
+
+def test_changed_seg_oset_gives_the_result_of_a_fresh_root(tmp_path):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    _run_all(cfg)
+    cfg["seg_oset"] = 100
+    lut, score = _run_all(cfg)
+    fresh_lut, fresh = _run_all(dict(cfg, workflow_root=str(tmp_path / "fresh")))
+    np.testing.assert_array_equal(lut, fresh_lut)
+    assert lut.min() == 2**60 + 101
+    np.testing.assert_array_equal(score.skeleton_erl, fresh.skeleton_erl)
+
+
+def test_larger_grid_keeps_partial_luts_but_not_the_combined_one(tmp_path):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    small = dict(cfg, z_range=[0])
+    _run_all(small)
+    first = vec.partial_lut_path(cfg, (0, 0, 0))
+    stamp = Path(first).stat().st_mtime_ns
+    with pytest.raises(ValueError, match="--reduce again"):
+        vec.far_counts_key(cfg)
+    lut, _ = _run_all(cfg, init=False)
+    assert np.all(lut != 0)
+    assert Path(first).stat().st_mtime_ns == stamp
+
+
+def _soma_files(tmp_path):
+    whole, none = tmp_path / "soma.h5", tmp_path / "no_soma.h5"
+    write_h5(whole, np.ones((8, 24, 48), dtype=np.uint8))
+    write_h5(none, np.zeros((8, 24, 48), dtype=np.uint8))
+    return whole, none
+
+
+def test_target_replaced_by_another_job_is_not_used(tmp_path, monkeypatch):
+    whole, _ = _soma_files(tmp_path)
+    cfg, _, _ = _shuffled_workflow(tmp_path, soma_mask=str(whole), soma_min_hits=1)
+    expected = _run_all(cfg)[1].skeleton_erl  # the soma covers everything: nothing far
+    other = dict(cfg, soma_min_hits=10**6)
+    build, calls = vec._build_far_target, []
+
+    def interleave(run_cfg, *args):
+        out = build(run_cfg, *args)
+        if not calls:
+            calls.append(1)
+            vec.build_far_target(other)  # the other job publishes its target now
+        return out
+
+    fresh = dict(cfg, workflow_root=str(tmp_path / "fresh"))
+    other["workflow_root"] = fresh["workflow_root"]
+    vec.init_workflow(fresh)
+    vec.run_chunks_local(fresh)
+    vec.reduce_and_score(fresh)
+    Path(vec.far_target_path(fresh)).unlink()
+    vec._FAR_CACHE.clear()
+    monkeypatch.setattr(vec, "_build_far_target", interleave)
+    vec.run_chunks_local(fresh, stage="far")
+    assert calls
+    _, score = vec.reduce_and_score(fresh, do_reduce=False, do_score=True)
+    np.testing.assert_array_equal(score.skeleton_erl, expected)
+    assert np.count_nonzero(expected) == 3
+
+
+def test_counts_replaced_by_another_job_are_not_scored(tmp_path, monkeypatch):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    _run_all(cfg)
+    read = vec.read_segment_counts
+
+    def interleave(path, **kwargs):
+        vec.run_chunks_local(dict(cfg, far_merge_distance=100), stage="far")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(vec, "read_segment_counts", interleave)
+    with pytest.raises(ValueError, match="other inputs"):
+        vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+
+
+def test_graph_replaced_while_mapping_never_reaches_the_score(tmp_path, monkeypatch):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    vec.init_workflow(cfg)
+    other = skel_to_erlgraph(
+        {1: SimpleNamespace(vertices=np.array([[0, 0, 0], [0, 0, 5]]), edges=np.array([[0, 1]]))}
+    )
+    compute, calls = vec.compute_segment_lut_tile_zyx, []
+
+    def interleave(*args, **kwargs):
+        if not calls:
+            calls.append(1)
+            other.save_npz(vec.graph_path(cfg))
+            write_h5(vec.vertices_path(cfg), other.get_nodes_position(None))
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(vec, "compute_segment_lut_tile_zyx", interleave)
+    vec.run_chunks_local(cfg)
+    with pytest.raises(FileNotFoundError, match="missing 8/8"):
+        vec.reduce_and_score(cfg)
+
+
+def test_soma_mask_replaced_during_the_run(tmp_path, monkeypatch):
+    whole, none = _soma_files(tmp_path)
+    cfg, _, _ = _shuffled_workflow(tmp_path, soma_mask=str(whole), soma_min_hits=1)
+    vec.init_workflow(cfg)
+    vec.run_chunks_local(cfg)
+    vec.reduce_and_score(cfg)
+
+    def replace_mask():
+        stat = whole.stat()
+        new = tmp_path / "new.h5"
+        shutil.copy(none, new)
+        os.utime(new, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(new, whole)
+
+    before = vec._file_stamp(str(whole))
+    count = vec.far_segment_counts
+
+    def interleave(*args, **kwargs):
+        out = count(*args, **kwargs)
+        replace_mask()
+        return out
+
+    monkeypatch.setattr(vec, "far_segment_counts", interleave)
+    with pytest.raises(RuntimeError, match="changed while it was read"):
+        vec.run_far_chunk(cfg, chunk_index=0)
+    assert not Path(vec.partial_far_path(cfg, (0, 0, 0))).exists()
+    assert vec._file_stamp(str(whole))[:2] == before[:2]  # same size and mtime
+
+    monkeypatch.undo()
+    _, score = _run_all(cfg, init=False)
+    assert np.count_nonzero(score.skeleton_erl) == 2  # the empty mask excuses nothing
+
+    monkeypatch.setattr(
+        vec, "skeleton_voxel_samples", lambda graph: (replace_mask(), np.zeros((0, 3)))[1]
+    )
+    with pytest.raises(RuntimeError, match="changed while it was read"):
+        vec.build_far_target(cfg)
+
+
+def test_fractional_nodes_map_and_reduce_alike(tmp_path):
+    """gt_vertices.h5 of an older version may round a node to another voxel."""
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    graph = vec.init_workflow(cfg)
+    write_h5(vec.vertices_path(cfg), graph.get_nodes_position(None) + 1)
+    lut, _ = _run_all(cfg, init=False)
+    assert np.all(lut != 0)
+
+
+def test_far_target_path_is_still_returned(tmp_path):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    vec.init_workflow(cfg)
+    assert vec.build_far_target(cfg) == vec.far_target_path(cfg)
+
+
+@pytest.mark.parametrize("stage", [[], ["--far"]])
+def test_wait_never_submits(tmp_path, monkeypatch, stage):
+    yaml = pytest.importorskip("yaml")
+    cfg, _, _ = _shuffled_workflow(tmp_path, backend="slurm")
+    _run_all(cfg)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"eval_volume_chunk": cfg}))
+    submitted = []
+    monkeypatch.setattr(vec, "submit_sbatch", lambda *a, **k: submitted.append(a))
+    args = ["--config", str(config_path), "--wait", "--wait-timeout", "5", *stage]
+    assert vec.main(args) == 0
+    assert submitted == []
+    assert vec.main(args[:2] + stage) == 0
+    assert len(submitted) == 1
+
+
+def test_sbatch_workers_get_the_same_config(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    config_path = tmp_path / "my config.yaml"
+    config_path.write_text(yaml.safe_dump({"eval_volume_chunk": cfg}))
+    overrides = ["far_merge_distance=9", f"workflow_root={tmp_path}/a b; $HOME"]
+    submitted = vec.build_config(config_path, overrides)
+    script = vec.build_sbatch_script(submitted, config_path=config_path, stage="far")
+    command = shlex.split(script.strip().splitlines()[-1])
+    args = vec.build_parser().parse_args(
+        [a.replace("$SLURM_ARRAY_TASK_ID", "3") for a in command[3:]]
+    )
+    worker = vec.build_config(args.config, args.overrides)
+    assert args.far and args.chunk_index == 3
+    assert worker == submitted
+
+
+def test_far_files_of_the_previous_version_are_recomputed(tmp_path):
+    """Planted with the keys and layout that version gave the same settings."""
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    lut, score = _run_all(cfg)
+    graph = vec.ERLGraph.from_npz(vec.graph_path(cfg))
+    settings = [cfg["soma_mask"], cfg["soma_dataset"], cfg["soma_scale"], cfg["soma_min_hits"]]
+    arrays = (graph.node_coords_zyx, graph.edge_u, graph.edge_v)
+    target_key = vec._digest(*arrays, [cfg["resolution"], 1.0], settings, None)
+    counts_key = vec._digest(
+        target_key,
+        np.unique(lut),
+        [cfg["far_merge_distance"], cfg["seg_path_format"], cfg["dataset"]],
+        [cfg["factor"], cfg["seg_oset"]],
+    )
+    # A target everywhere and no counts: reusing either would hide the far merge.
+    everywhere = np.argwhere(np.ones((8, 24, 48))).astype(float)
+    np.savez(vec.far_target_path(cfg), points=everywhere, soma_ids=[], key=target_key)
+    empty = np.zeros(0, dtype=np.int64)
+    for chunk in vec.build_chunk_list(cfg):
+        write_h5(
+            vec.partial_far_path(cfg, chunk),
+            [empty, empty, np.frombuffer(counts_key.encode(), dtype=np.uint8)],
+            ["ids", "counts", "key"],
+        )
+    vec._FAR_CACHE.clear()
+    with pytest.raises(FileNotFoundError, match="far counts incomplete"):
+        vec.reduce_and_score(cfg, do_reduce=False, do_score=True)
+    _, again = _run_all(cfg, init=False)
+    np.testing.assert_array_equal(again.skeleton_erl, score.skeleton_erl)
+    assert np.count_nonzero(score.skeleton_erl) == 2
+
+
+def test_run_chunk_with_given_points_writes_a_usable_lut(tmp_path):
+    cfg, _, _ = _shuffled_workflow(tmp_path)
+    pts = vec.init_workflow(cfg).get_nodes_position(None)
+    for index in range(8):
+        vec.run_chunk(cfg, chunk_index=index, pts=pts)
+    lut, _ = vec.reduce_and_score(cfg)
+    assert np.all(lut != 0)

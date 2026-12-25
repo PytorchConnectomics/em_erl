@@ -202,7 +202,8 @@ python examples/eval_volume_chunk.py --config examples/eval_volume_chunk.yaml --
 Chunk ranges are template keys for `seg_path_format % (z, y, x)`. `factor` is a
 length-3 zyx multiplier from key to voxel start, so each worker samples a tile
 at `voxel_offset = [z, y, x] * factor`. For index-keyed files, use the chunk
-shape as `factor`. For voxel-start-keyed axes, use `1` on that axis; the
+shape as `factor`. For voxel-start-keyed axes, use `1` on that axis (a y/x tile
+then owns its whole extent, otherwise `factor` voxels); the
 j0126-style YAML uses `factor: [1, 2048, 2048]` because z keys are voxel starts
 and y/x keys are tile indices.
 
@@ -213,7 +214,8 @@ Common modes:
   array task can provide `SLURM_ARRAY_TASK_ID`.
 - `--parallel N` or `--local` maps the full grid with local multiprocessing.
 - `--sbatch` emits and submits a SLURM array script under `slurm_outputs/`;
-  `--wait` polls for all partial LUT files and fails after a stall timeout.
+  `--wait` polls for all partial LUT files (with `--far`, far files), fails after
+  a stall timeout, and never submits. `key=value` overrides reach the workers.
 - `--reduce` combines partial LUTs; `--score` scores the combined LUT. They can
   be run together.
 

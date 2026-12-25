@@ -482,6 +482,68 @@ class TestComputeSegmentLutTileZyx:
         out = combine_segment_lut_tile_zyx([0], [0, 1], [0, 1], out_path_format)
         np.testing.assert_array_equal(out, np.array([11, 22], dtype=np.uint32))
 
+    @pytest.mark.parametrize("factor", [[1, 10, 10], [1, 1, 1], [1, 10, 1]])
+    def test_nodes_in_any_order(self, tmp_path, factor):
+        """Tile keys are indices (factor 10) or voxel starts (factor 1) per axis."""
+        rng = np.random.default_rng(0)
+        volume = rng.permutation(6 * 20 * 20).reshape(6, 20, 20).astype(np.uint32) + 1
+        pts = np.stack([rng.integers(0, n, 300) for n in volume.shape], axis=1)
+        seg_path, out_path = str(tmp_path / "s%d_%d_%d.h5"), str(tmp_path / "o%d_%d_%d.h5")
+        zran = [0, 3]
+        yran, xran = ([0, 10] if f == 1 else [0, 1] for f in factor[1:])
+        for z in zran:
+            for y in yran:
+                for x in xran:
+                    y0, x0 = y * factor[1], x * factor[2]
+                    tile = volume[z : z + 3, y0 : y0 + 10, x0 : x0 + 10]
+                    write_h5(seg_path % (z, y, x), tile)
+        compute_segment_lut_tile_zyx(seg_path, zran, yran, xran, pts, out_path, factor)
+        out = combine_segment_lut_tile_zyx(zran, yran, xran, out_path)
+        np.testing.assert_array_equal(out, volume[tuple(pts.T)])
+
+    def test_overlap_margin_does_not_take_nodes_from_the_next_tile(self, tmp_path):
+        seg_path, out_path = str(tmp_path / "s%d_%d_%d.h5"), str(tmp_path / "o%d_%d_%d.h5")
+        write_h5(seg_path % (0, 0, 0), np.full((1, 4, 6), 1, np.uint32))  # 2 voxels of margin
+        write_h5(seg_path % (0, 0, 1), np.full((1, 4, 6), 2, np.uint32))
+        pts = np.array([[0, 0, 3], [0, 0, 5]])
+        for xran in ([0, 1], [1, 0]):
+            compute_segment_lut_tile_zyx(seg_path, [0], [0], xran, pts, out_path, [1, 4, 4])
+            assert combine_segment_lut_tile_zyx([0], [0], xran, out_path).tolist() == [1, 2]
+
+    def test_z_tiles(self, tmp_path):
+        from em_erl.eval import combine_segment_lut_tile_z, compute_segment_lut_tile_z
+
+        rng = np.random.default_rng(0)
+        volume = rng.permutation(6 * 9 * 9).reshape(6, 9, 9).astype(np.uint32) + 1
+        pts = np.stack([rng.integers(0, n, 100) for n in volume.shape], axis=1)
+        pts[0] = [2, 8, 8]
+        for z in (0, 1):
+            write_h5(str(tmp_path / f"s{z}.h5"), volume[3 * z : 3 * z + 3])
+        out_path = str(tmp_path / "o%d.h5")
+        compute_segment_lut_tile_z(str(tmp_path / "s%d.h5"), [0, 1], pts, out_path, factor=3)
+        out = combine_segment_lut_tile_z(out_path, [0, 1])
+        np.testing.assert_array_equal(out, volume[tuple(pts.T)])
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_nodes_outside_the_volume_are_segment_0(num_workers):
+    volume = np.arange(1, 28, dtype=np.uint32).reshape(3, 3, 3)
+    pts = [[1, 1, 1], [-1, 0, 0], [0, 0, -1], [0, 3, 0], [3, 0, 0], [2, 2, 2]]
+    lut, _ = compute_segment_lut(volume, np.array(pts), num_workers=num_workers)
+    assert lut.tolist() == [14, 0, 0, 0, 0, 27]
+
+
+def test_zarr_volume_source(tmp_path, monkeypatch):
+    zarr = pytest.importorskip("zarr")
+    from em_erl.sampling import open_volume_source
+
+    data = np.arange(24, dtype=np.uint16).reshape(2, 3, 4)
+    path = str(tmp_path / "vol.zarr")
+    zarr.open_group(path, mode="w").create_dataset("main", data=data, shape=data.shape)
+    monkeypatch.delattr(zarr, "hierarchy", raising=False)  # zarr 3 has none
+    with open_volume_source(path) as source:
+        np.testing.assert_array_equal(source.read_full(), data)
+
 
 class TestComputeErlScore:
     def test_perfect_segmentation(self):
@@ -1079,21 +1141,16 @@ def test_erl_is_invariant_to_segment_relabelling_with_huge_ids():
     # handful of merging segments the bug is invisible -- which is exactly why it
     # showed up at merge_threshold=0 (every multi-skeleton segment merges, so the
     # set is large) and never at mt=50.
-    n_skel = 24
+    n_skel = 48
     graph = _merge_graph(n_skel, nodes_per_skeleton=4)
 
     base = np.uint64(1 << 60)   # float64 spacing here is 256
     lut_big = np.zeros(n_skel * 4, dtype=np.uint64)
     for k in range(n_skel):
         o = k * 4
-        # M_k spans skeletons k and k+1 -> every M_k is a merging segment
-        m = base + np.uint64(2 * ((k % n_skel) + 1))
-        c = base + np.uint64(2 * (k + 1) + 1)     # private to skeleton k, adjacent to an M
-        lut_big[o:o + 2] = c
-        lut_big[o + 2:o + 4] = m
-    # give skeleton k's tail segment to skeleton k+1's head so the M's really span two
-    for k in range(n_skel - 1):
-        lut_big[(k + 1) * 4:(k + 1) * 4 + 0] = lut_big[k * 4 + 2]
+        # Skeletons 2j and 2j+1 share M_j, a merging segment, on their last two nodes.
+        lut_big[o:o + 2] = base + np.uint64(2 * (k + 1) + 1)  # private to skeleton k
+        lut_big[o + 2:o + 4] = base + np.uint64(2 * (k // 2 + 1))
 
     uniq = np.unique(lut_big)
     lut_small = (np.searchsorted(uniq, lut_big) + 1).astype(np.uint64)
@@ -1103,6 +1160,8 @@ def test_erl_is_invariant_to_segment_relabelling_with_huge_ids():
     small = compute_erl_score(graph, lut_small, None, merge_threshold=0)
     small.compute_erl()
 
+    merging = [s for s in np.unique(lut_big) if len(set(np.flatnonzero(lut_big == s) // 4)) > 1]
+    assert len(merging) == 24, "np.isin sorts, and promotes, only for a large set"
     assert small.erl[0] > 0, "degenerate fixture -- nothing left to lose"
     assert big.erl[0] == pytest.approx(small.erl[0]), (
         f"ERL changed under a bijective relabelling: {big.erl[0]} (huge ids) vs "

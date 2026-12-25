@@ -9,16 +9,25 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
-import socket
+import shlex
 import subprocess
 import tempfile
 import textwrap
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
-from em_erl.io import load_skeletons, read_vol, write_h5
-from em_erl.erl import ERLGraph, skel_to_erlgraph
+from em_erl.io import (
+    StaleFileError,
+    load_skeletons,
+    read_h5,
+    read_h5_key,
+    read_vol,
+    write_atomic,
+    write_h5,
+)
+from em_erl.erl import ERLGraph, floor_voxel, skel_to_erlgraph
 from em_erl.eval import (
     combine_segment_lut_tile_zyx,
     compute_segment_lut_tile_zyx,
@@ -31,8 +40,8 @@ from em_erl.far import (
     densify_skeleton_points,
     far_segment_counts,
     read_segment_counts,
-    read_segment_counts_key,
     skeleton_voxel_samples,
+    soma_spacing,
     target_spacing,
     write_segment_counts,
 )
@@ -161,6 +170,8 @@ def build_config(config_path=None, overrides=None, config_data=None):
         block = config_data.get("eval_volume_chunk", config_data)
 
     cfg = apply_overrides(block, overrides or [])
+    # SLURM workers read the YAML file again and need the same overrides.
+    cfg["_overrides"] = [*block.get("_overrides", []), *(overrides or [])]
     if config_path is not None:
         cfg["_config_path"] = str(Path(config_path).expanduser().resolve())
     return normalize_config(cfg)
@@ -279,8 +290,8 @@ def init_workflow(config):
         raise ValueError("Config must provide gt_skeleton or gt_graph for --init-only")
 
     pts = graph.get_nodes_position(None)
-    write_h5(vertices_path(cfg), pts)
-    graph.save_npz(graph_path(cfg))
+    write_atomic(graph_path(cfg), graph.save_npz)
+    write_atomic(vertices_path(cfg), lambda path: write_h5(path, pts))
     if cfg["far_merge_distance"] > 0:
         build_far_target(cfg, graph)
     print("initialized chunked volume evaluation workflow")
@@ -325,10 +336,6 @@ def _resolve_chunk(cfg, chunk_index=None, chunk_key=None):
 _FAR_CACHE = {}
 
 
-def _far_is_current(path, counts_key):
-    return os.path.exists(path) and read_segment_counts_key(path) == counts_key
-
-
 def _soma_mask(cfg, ids=None):
     if cfg["soma_mask"] == "":
         return None
@@ -348,51 +355,108 @@ def _digest(*items):
 
 
 def _file_stamp(path):
-    """Size and mtime of a file (of every file in a Zarr directory); None if missing."""
+    """Size, times and inode of a file (of every file in a Zarr directory); None if missing.
+
+    A copied mtime does not hide a replaced file: ctime and inode still differ.
+    """
     if not path or not os.path.exists(path):
         return None
     if os.path.isdir(path):
         files = sorted(p for p in Path(path).rglob("*") if p.is_file())
         return [[str(p.relative_to(path)), *_file_stamp(p)] for p in files]
     stat = os.stat(path)
-    return [stat.st_size, stat.st_mtime_ns]
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
 
 
-def _far_target_key(cfg, graph):
+def _workflow_points(cfg):
+    """Voxel index of every graph node, from the file that scoring uses."""
+    with np.load(graph_path(cfg)) as graph:
+        return floor_voxel(graph["node_coords_zyx"])
+
+
+def _lut_key(cfg, pts):
+    """Digest of everything a partial LUT is computed from, except the segmentation
+    content. The tag changes when the code gives other values for the same inputs."""
+    return _digest(
+        "lut-2",
+        pts,
+        [cfg["seg_path_format"], cfg["dataset"], cfg["factor"], cfg["seg_oset"]],
+    )
+
+
+def _combined_lut_key(cfg, pts):
+    """Like ``_lut_key``, plus the grid: partial LUTs stay valid when it grows."""
+    return _digest(_lut_key(cfg, pts), [cfg["z_range"], cfg["y_range"], cfg["x_range"]])
+
+
+def _load_combined_lut(cfg, pts):
+    path = combined_lut_path(cfg)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} is missing; run the LUT stage and --reduce first")
+    try:
+        return read_h5(path, key=_combined_lut_key(cfg, pts))
+    except StaleFileError as exc:
+        raise StaleFileError(
+            f"{path} does not match the current settings or skeleton; "
+            "run the LUT stage and --reduce again"
+        ) from exc
+
+
+def _far_target_key(cfg, graph, soma_stamp):
     """Digest of everything far_target.npz is computed from."""
     return _digest(
+        "far-target-2",
         graph.node_coords_zyx,
         graph.edge_u,
         graph.edge_v,
-        [cfg["resolution"], target_spacing(cfg["resolution"], cfg["far_merge_distance"])],
+        [cfg["resolution"], cfg["far_merge_distance"]],
         [cfg["soma_mask"], cfg["soma_dataset"], cfg["soma_scale"], cfg["soma_min_hits"]],
-        _file_stamp(cfg["soma_mask"]),
+        soma_stamp,
+    )
+
+
+def _far_run(cfg, graph=None, lut=None):
+    """Inputs of the far stage, each read once, and the keys computed from them.
+
+    Another job may replace any file of the workflow at any time, so nothing is read
+    a second time after it went into a key.
+    """
+    if cfg["far_merge_distance"] <= 0:
+        raise ValueError("--far needs far_merge_distance > 0 in the config")
+    if graph is None:
+        graph = ERLGraph.from_npz(graph_path(cfg))
+    if lut is None:
+        lut = _load_combined_lut(cfg, graph.get_nodes_position(None))
+    candidates = np.unique(lut[lut != 0])
+    soma_stamp = _file_stamp(cfg["soma_mask"])
+    target_key = _far_target_key(cfg, graph, soma_stamp)
+    # A changed setting, skeleton, soma or LUT must not reuse counts from an earlier
+    # run in the same workflow_root.
+    key = _digest(
+        "far-2",
+        target_key,
+        candidates,
+        [cfg["far_merge_distance"], cfg["seg_path_format"], cfg["dataset"]],
+        [cfg["factor"], cfg["seg_oset"]],
+    )
+    return SimpleNamespace(
+        graph=graph,
+        candidates=candidates,
+        soma_stamp=soma_stamp,
+        target_key=target_key,
+        key=key,
     )
 
 
 def far_counts_key(cfg):
     """Digest of everything a partial far file is computed from, except the
-    segmentation content: a changed setting, skeleton, soma or LUT must not reuse
-    counts from an earlier run in the same workflow_root."""
-    cfg = normalize_config(cfg)
-    if cfg["far_merge_distance"] <= 0:
-        raise ValueError("--far needs far_merge_distance > 0 in the config")
-    return _digest(
-        _far_target_key(cfg, ERLGraph.from_npz(graph_path(cfg))),
-        _far_candidates(cfg),
-        [cfg["far_merge_distance"], cfg["seg_path_format"], cfg["dataset"]],
-        [cfg["factor"], cfg["seg_oset"]],
-    )
+    segmentation content."""
+    return _far_run(normalize_config(cfg)).key
 
 
-def _far_candidates(cfg):
-    lut_path = combined_lut_path(cfg)
-    if not os.path.exists(lut_path):
-        raise FileNotFoundError(
-            f"{lut_path} is missing; run the LUT stage and --reduce before --far"
-        )
-    candidates = np.unique(read_vol(lut_path))
-    return candidates[candidates != 0]
+def _check_soma_unchanged(cfg, soma_stamp):
+    if _file_stamp(cfg["soma_mask"]) != soma_stamp:
+        raise RuntimeError(f"{cfg['soma_mask']} changed while it was read; run --far again")
 
 
 def build_far_target(cfg, graph=None):
@@ -400,11 +464,14 @@ def build_far_target(cfg, graph=None):
     cfg = normalize_config(cfg)
     if graph is None:
         graph = ERLGraph.from_npz(graph_path(cfg))
-    points = densify_skeleton_points(
-        graph,
-        spacing=target_spacing(cfg["resolution"], cfg["far_merge_distance"]),
-        coord_resolution=cfg["resolution"],
-    )
+    _build_far_target(cfg, graph, _file_stamp(cfg["soma_mask"]))
+    return far_target_path(cfg)
+
+
+def _build_far_target(cfg, graph, soma_stamp):
+    """``(points, soma_ids)``, also written to far_target.npz."""
+    spacing = target_spacing(cfg["resolution"], cfg["far_merge_distance"])
+    points = densify_skeleton_points(graph, spacing, coord_resolution=cfg["resolution"])
     soma_ids = np.zeros(0, dtype=np.int64)
     soma_hits = np.zeros(0, dtype=np.int64)
     soma = _soma_mask(cfg)
@@ -413,9 +480,10 @@ def build_far_target(cfg, graph=None):
             soma_ids, soma_hits = soma.select_from_nodes(
                 skeleton_voxel_samples(graph), min_hits=cfg["soma_min_hits"]
             )
-            surface = soma.surface_points(cfg["resolution"])
+            surface = soma.surface_points(cfg["resolution"], spacing=soma_spacing(spacing))
         finally:
             soma.close()
+        _check_soma_unchanged(cfg, soma_stamp)
         print(
             f"soma: {len(soma_ids)} instances hit by the gt skeleton "
             f"(>= {cfg['soma_min_hits']} voxel samples): "
@@ -423,76 +491,73 @@ def build_far_target(cfg, graph=None):
             f"{len(surface)} surface points"
         )
         points = np.vstack([points, surface])
+
+        def write_ids(tmp):
+            with open(tmp, "w") as handle:
+                handle.write("# soma_id\tskeleton_voxel_samples\n")
+                for sid, hit in zip(soma_ids.tolist(), soma_hits.tolist()):
+                    handle.write(f"{sid}\t{hit}\n")
+
+        write_atomic(Path(cfg["workflow_root"]) / "far_soma_ids.txt", write_ids)
     path = far_target_path(cfg)
-    # Array tasks may build it at the same time; each writes its own temporary file.
-    tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp.npz"
-    np.savez(
-        tmp,
-        points=points,
-        soma_ids=soma_ids,
-        soma_hits=soma_hits,
-        key=_far_target_key(cfg, graph),
+    write_atomic(
+        path,
+        lambda tmp: np.savez(
+            tmp,
+            points=points,
+            soma_ids=soma_ids,
+            soma_hits=soma_hits,
+            key=_far_target_key(cfg, graph, soma_stamp),
+        ),
     )
-    if soma is not None:
-        ids_path = str(Path(cfg["workflow_root"]) / "far_soma_ids.txt")
-        ids_tmp = f"{ids_path}.{socket.gethostname()}.{os.getpid()}.tmp"
-        with open(ids_tmp, "w") as handle:
-            handle.write("# soma_id\tskeleton_voxel_samples\n")
-            for sid, hit in zip(soma_ids.tolist(), soma_hits.tolist()):
-                handle.write(f"{sid}\t{hit}\n")
-        os.replace(ids_tmp, ids_path)
-    os.replace(tmp, path)
     print(f"wrote far target: {path} ({len(points)} points)")
-    return path
+    return points, soma_ids
 
 
-def _load_far_target(cfg):
+def _load_far_target(cfg, run):
     path = far_target_path(cfg)
-    graph = ERLGraph.from_npz(graph_path(cfg))
     if os.path.exists(path):
         with np.load(path) as target:
-            if "key" in target and str(target["key"]) == _far_target_key(cfg, graph):
+            if "key" in target and str(target["key"]) == run.target_key:
                 return target["points"], target["soma_ids"]
         print(f"far target is out of date, rebuilding: {path}")
-    build_far_target(cfg, graph)
-    with np.load(path) as target:
-        return target["points"], target["soma_ids"]
+    return _build_far_target(cfg, run.graph, run.soma_stamp)
 
 
-def _far_inputs(cfg, key):
-    """Skeleton distance index, candidate segment ids and soma mask, cached per process."""
-    if key not in _FAR_CACHE:
-        points, soma_ids = _load_far_target(cfg)
+def _far_inputs(cfg, run):
+    """Skeleton distance index and soma mask, cached per process."""
+    if run.key not in _FAR_CACHE:
+        points, soma_ids = _load_far_target(cfg, run)
         # One process per core: a pool worker must not start threads of its own.
         workers = 1 if multiprocessing.parent_process() is not None else -1
-        for _, _, soma in _FAR_CACHE.values():
+        spacing = target_spacing(cfg["resolution"], cfg["far_merge_distance"])
+        if cfg["soma_mask"] != "":
+            spacing = soma_spacing(spacing)
+        for _, soma in _FAR_CACHE.values():
             if soma is not None:
                 soma.close()
         _FAR_CACHE.clear()
-        _FAR_CACHE[key] = (
-            SkeletonDistance(points, workers=workers),
-            _far_candidates(cfg),
+        _FAR_CACHE[run.key] = (
+            SkeletonDistance(points, workers=workers, spacing=spacing),
             _soma_mask(cfg, ids=soma_ids),
         )
-    return _FAR_CACHE[key]
+    return _FAR_CACHE[run.key]
 
 
-def run_far_chunk(config, chunk_index=None, chunk_key=None, counts_key=None):
+def run_far_chunk(config, chunk_index=None, chunk_key=None, run=None):
     """Count far-from-gt voxels per candidate segment in one segmentation chunk.
 
     Every chunk is read, including chunks without skeleton nodes: a segment that
     touches a skeleton elsewhere can run into any chunk. An existing output is kept
-    only when its key matches ``counts_key`` (default ``far_counts_key(config)``).
+    only when its key matches the current inputs (``run``, default ``_far_run``).
     """
     cfg = normalize_config(config)
-    if cfg["far_merge_distance"] <= 0:
-        raise ValueError("--far needs far_merge_distance > 0 in the config")
+    run = _far_run(cfg) if run is None else run
     chunk_index, chunk_key = _resolve_chunk(cfg, chunk_index, chunk_key)
     output_path = partial_far_path(cfg, chunk_key)
-    counts_key = far_counts_key(cfg) if counts_key is None else counts_key
-    if _far_is_current(output_path, counts_key):
+    if read_h5_key(output_path) == run.key:
         return output_path
-    skeleton, candidates, soma = _far_inputs(cfg, counts_key)
+    skeleton, soma = _far_inputs(cfg, run)
     seg_path = cfg["seg_path_format"] % tuple(chunk_key)
     print(f"computing far counts: {output_path}")
     seg = read_vol(seg_path, cfg["dataset"])
@@ -501,34 +566,29 @@ def run_far_chunk(config, chunk_index=None, chunk_key=None, counts_key=None):
         cfg["resolution"],
         cfg["far_merge_distance"],
         skeleton,
-        candidate_ids=candidates,
+        candidate_ids=run.candidates,
         offset_zyx=np.array(chunk_key) * np.array(cfg["factor"]),
         seg_oset=cfg["seg_oset"],
         soma=soma,
     )
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = f"{output_path}.{socket.gethostname()}.{os.getpid()}.tmp.h5"
-    write_segment_counts(tmp_path, ids, counts, key=counts_key)
-    os.replace(tmp_path, output_path)
+    _check_soma_unchanged(cfg, run.soma_stamp)
+    write_atomic(
+        output_path, lambda path: write_segment_counts(path, ids, counts, key=run.key)
+    )
     print(f"chunk {chunk_index} key={chunk_key} far segments={len(ids)} output={output_path}")
     return output_path
 
 
-def run_chunk(config, chunk_index=None, chunk_key=None):
+def run_chunk(config, chunk_index=None, chunk_key=None, pts=None, lut_key=None):
+    """Write the partial LUT of one chunk; ``pts`` and ``lut_key`` belong together."""
     cfg = normalize_config(config)
-    if chunk_key is None:
-        if chunk_index is None:
-            env_index = os.environ.get("SLURM_ARRAY_TASK_ID")
-            if env_index is None:
-                raise ValueError("chunk_index is required outside a SLURM array task")
-            chunk_index = int(env_index)
-        chunk_key = chunk_index_to_key(cfg, chunk_index)
-    else:
-        chunk_key = tuple(int(x) for x in chunk_key)
-        chunk_index = chunk_key_to_index(cfg, chunk_key)
+    chunk_index, chunk_key = _resolve_chunk(cfg, chunk_index, chunk_key)
+    if pts is None:
+        pts, lut_key = _workflow_points(cfg), None
+    if lut_key is None:
+        lut_key = _lut_key(cfg, pts)
 
     z, y, x = chunk_key
-    pts = read_vol(vertices_path(cfg))
     compute_segment_lut_tile_zyx(
         cfg["seg_path_format"],
         [z],
@@ -539,6 +599,7 @@ def run_chunk(config, chunk_index=None, chunk_key=None):
         factor=cfg["factor"],
         dataset=cfg["dataset"],
         seg_oset=cfg["seg_oset"],
+        key=lut_key,
     )
     output_path = partial_lut_path(cfg, chunk_key)
     print(f"chunk {chunk_index} key={chunk_key} output={output_path}")
@@ -546,13 +607,15 @@ def run_chunk(config, chunk_index=None, chunk_key=None):
 
 
 def run_chunk_indices(config, chunk_indices, stage="lut"):
+    cfg = normalize_config(config)
     if stage == "far":
-        counts_key = far_counts_key(config)
-        return [
-            run_far_chunk(config, chunk_index=index, counts_key=counts_key)
-            for index in chunk_indices
-        ]
-    return [run_chunk(config, chunk_index=index) for index in chunk_indices]
+        run = _far_run(cfg)
+        return [run_far_chunk(cfg, chunk_index=index, run=run) for index in chunk_indices]
+    pts = _workflow_points(cfg)
+    lut_key = _lut_key(cfg, pts)
+    return [
+        run_chunk(cfg, chunk_index=index, pts=pts, lut_key=lut_key) for index in chunk_indices
+    ]
 
 
 def _set_worker_thread_env():
@@ -601,6 +664,12 @@ def _slurm_value(slurm, *keys, default=""):
     return default
 
 
+def _worker_args(cfg, config_path):
+    """Quoted ``--config`` and overrides that give another process the same config."""
+    config = shlex.quote(str(config_path))
+    return " ".join([config, *map(shlex.quote, cfg.get("_overrides", []))])
+
+
 def build_sbatch_script(config, config_path=None, stage="lut"):
     cfg = normalize_config(config)
     n_chunks = len(build_chunk_list(cfg))
@@ -630,9 +699,9 @@ def build_sbatch_script(config, config_path=None, stage="lut"):
         #SBATCH --error={slurm_dir}/%A_%a.err
 
         set -euo pipefail
-        cd {repo_root}
+        cd {shlex.quote(str(repo_root))}
         source {conda_init} {conda_env}
-        python -u examples/eval_volume_chunk.py --config {abs_config} --chunk-index $SLURM_ARRAY_TASK_ID{far_flag}
+        python -u examples/eval_volume_chunk.py --config {_worker_args(cfg, abs_config)} --chunk-index $SLURM_ARRAY_TASK_ID{far_flag}
         """
     )
 
@@ -659,26 +728,26 @@ def submit_sbatch(config, config_path=None, stage="lut"):
     monitor_config = Path(config_path or cfg.get("_config_path", "")).expanduser().resolve()
     print(
         "monitor: "
-        f"python examples/eval_volume_chunk.py --config {monitor_config} --wait"
+        f"python examples/eval_volume_chunk.py --config {_worker_args(cfg, monitor_config)} --wait"
         + (" --far" if stage == "far" else "")
     )
     return result
 
 
-def _missing_chunks(config, chunks=None, stage="lut", counts_key=None):
-    """Chunks without output; for the far stage, also those from other inputs."""
+def _stage_key(cfg, stage):
+    return _far_run(cfg).key if stage == "far" else _lut_key(cfg, _workflow_points(cfg))
+
+
+def _missing_chunks(config, chunks=None, stage="lut", key=None):
+    """``(index, chunk key, path)`` of chunks without output, or with output computed
+    from other inputs. ``chunks`` holds ``(index, chunk key)``, default the whole grid."""
     cfg = normalize_config(config)
-    if stage == "far" and counts_key is None:
-        counts_key = far_counts_key(cfg)
+    if key is None:
+        key = _stage_key(cfg, stage)
     if chunks is None:
-        chunks = build_chunk_list(cfg)
-    missing = []
-    for index, key in enumerate(chunks):
-        path = partial_path(cfg, key, stage)
-        done = _far_is_current(path, counts_key) if stage == "far" else os.path.exists(path)
-        if not done:
-            missing.append((index, key, path))
-    return missing
+        chunks = enumerate(build_chunk_list(cfg))
+    paths = [(index, chunk, partial_path(cfg, chunk, stage)) for index, chunk in chunks]
+    return [item for item in paths if read_h5_key(item[2]) != key]
 
 
 def _format_missing_message(prefix, missing, total):
@@ -711,10 +780,12 @@ def wait_for_completion(
     last_progress = started
     last_done = -1
     last_print = 0.0
-    counts_key = far_counts_key(cfg) if stage == "far" else None
+    key = _stage_key(cfg, stage)
+    pending = list(enumerate(chunks))
 
     while True:
-        missing = _missing_chunks(cfg, chunks, stage=stage, counts_key=counts_key)
+        missing = _missing_chunks(cfg, pending, stage=stage, key=key)
+        pending = [(index, chunk) for index, chunk, _ in missing]
         done = total - len(missing)
         now = time.monotonic()
         if done != last_done:
@@ -754,33 +825,50 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
     cfg = normalize_config(config)
     lut = None
     score = None
+    if not (do_reduce or do_score):
+        return lut, score
+    graph = ERLGraph.from_npz(graph_path(cfg))
+    pts = graph.get_nodes_position(None)
+    total = len(build_chunk_list(cfg))
     if do_reduce:
+        lut_key = _lut_key(cfg, pts)
+        missing = _missing_chunks(cfg, key=lut_key)
+        if missing:
+            raise FileNotFoundError(
+                _format_missing_message(
+                    "partial LUTs incomplete or out of date; run the LUT stage first",
+                    missing,
+                    total,
+                )
+            )
         lut = combine_segment_lut_tile_zyx(
             cfg["z_range"],
             cfg["y_range"],
             cfg["x_range"],
             lut_output_path_format(cfg),
+            key=lut_key,
         )
-        write_h5(combined_lut_path(cfg), lut)
+        write_atomic(
+            combined_lut_path(cfg),
+            lambda path: write_h5(path, lut, key=_combined_lut_key(cfg, pts)),
+        )
         print(f"wrote combined LUT: {combined_lut_path(cfg)} ({len(lut)} nodes)")
 
     if do_score:
         if lut is None:
-            lut = read_vol(combined_lut_path(cfg))
-        graph = ERLGraph.from_npz(graph_path(cfg))
+            lut = _load_combined_lut(cfg, pts)
         far_counts = None
         if cfg["far_merge_distance"] > 0:
-            missing = _missing_chunks(cfg, stage="far")
+            run = _far_run(cfg, graph, lut)
+            missing = _missing_chunks(cfg, stage="far", key=run.key)
             if missing:
                 raise FileNotFoundError(
                     _format_missing_message(
-                        "far counts incomplete; run --far first",
-                        missing,
-                        len(build_chunk_list(cfg)),
+                        "far counts incomplete; run --far first", missing, total
                     )
                 )
             far_counts = accumulate_segment_counts(
-                read_segment_counts(partial_far_path(cfg, key))
+                read_segment_counts(partial_far_path(cfg, key), key=run.key)
                 for key in build_chunk_list(cfg)
             )
             n_far = int(np.count_nonzero(far_counts[1] > cfg["merge_threshold"]))
@@ -885,6 +973,8 @@ def main(argv=None):
                 poll_interval=args.poll_interval,
                 stage=stage,
             )
+            if not (args.reduce or args.score):
+                return 0
 
         if args.reduce or args.score:
             reduce_and_score(cfg, do_reduce=args.reduce, do_score=args.score)

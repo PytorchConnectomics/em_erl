@@ -110,10 +110,12 @@ def floor_voxel(position):
     """Voxel index of a voxel-unit position.
 
     Graph coordinates are float32 physical values, so ``index * res / res`` can
-    land just under ``index``. The tolerance undoes that instead of moving the
-    node to the previous voxel.
+    land just under ``index``. The tolerance undoes that, and is no larger than
+    float32 rounding at that coordinate, so other positions keep their voxel.
     """
-    return np.floor(np.asarray(position, dtype=np.float64) + 1e-3).astype(np.int64)
+    position = np.asarray(position, dtype=np.float64)
+    tolerance = 2 * np.finfo(np.float32).eps * np.maximum(np.abs(position), 1.0)
+    return np.floor(position + tolerance).astype(np.int64)
 
 
 @dataclass(slots=True)
