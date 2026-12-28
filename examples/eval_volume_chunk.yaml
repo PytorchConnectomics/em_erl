@@ -13,7 +13,7 @@ eval_volume_chunk:
   workflow_root: results/eval_chunk_j0126
   merge_threshold: 50
   # Optional far-from-gt false merges: segment voxels farther than this distance
-  # from every gt skeleton (same unit as resolution, zyx voxel size of the seg).
+  # from the gt skeleton it is scored for (same unit as resolution, zyx voxel size of the seg).
   # Run the map stage again with --far after --reduce, then --score.
   # far_merge_distance: 3000
   # resolution: [20, 9, 9]

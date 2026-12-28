@@ -735,10 +735,12 @@ def test_per_skeleton_counts_match_brute_force(seed):
     rng = np.random.default_rng(seed)
     seg = rng.integers(0, 5, size=(5, 6, 7)).astype(np.uint64).repeat(4, 0).repeat(6, 1).repeat(5, 2)
     ends = rng.integers(0, seg.shape, size=(3, 2, 3))
+    ends[:, 0, 0], ends[:, 1, 0] = 0, 19
     graph = skel_to_erlgraph({str(i): _line_graph(a, b, 9)["0"] for i, (a, b) in enumerate(ends)})
     lut = seg[tuple(graph.get_nodes_position().T)]
     # Touching instances: each one's surface must be sampled at the contact too.
-    mask = rng.integers(0, 4, size=(5, 6, 7)).astype(np.uint16)
+    mask = rng.integers(1, 4, size=(5, 6, 7)).astype(np.uint16)
+    mask[rng.random(mask.shape) < 0.8] = 0
     scale, distance = (4, 6, 5), 6.0
     far = _far_per_skeleton(
         graph, seg, lut, distance, mask=mask, scale=scale, soma_min_hits=2, chunks=3
@@ -760,3 +762,16 @@ def test_per_skeleton_counts_match_brute_force(seed):
     assert len(expected) > 0
     # The cut may move outward by distance / 3000, which no voxel distance here falls in.
     assert sorted(got) == sorted(expected)
+
+
+@pytest.mark.parametrize("spacing", [None, 4.0])
+def test_touching_cell_bodies_keep_their_own_surfaces(spacing):
+    from em_erl.far import SomaMask
+
+    mask = np.zeros((4, 5, 8), dtype=np.uint16)
+    mask[:3, 1:4, 1:4], mask[1:, 1:4, 4:7] = 1, 2
+    both = SomaMask(mask, (2, 3, 3), ids=[1, 2])
+    points, ids = both.surface_points((1, 1, 1), spacing=spacing, return_ids=True)
+    for i in (1, 2):
+        alone = both.with_ids([i]).surface_points((1, 1, 1), spacing=spacing)
+        assert sorted(points[ids == i].tolist()) == sorted(alone.tolist())

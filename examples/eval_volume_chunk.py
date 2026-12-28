@@ -34,16 +34,13 @@ from em_erl.eval import (
     score_graph_with_lut,
 )
 from em_erl.far import (
-    SkeletonDistance,
+    SkeletonTargets,
     SomaMask,
-    accumulate_segment_counts,
-    densify_skeleton_points,
-    far_segment_counts,
-    read_segment_counts,
-    skeleton_voxel_samples,
-    soma_spacing,
-    target_spacing,
-    write_segment_counts,
+    accumulate_skeleton_counts,
+    read_skeleton_counts,
+    skeleton_far_counts,
+    skeleton_target_arrays,
+    write_skeleton_counts,
 )
 
 
@@ -405,8 +402,9 @@ def _load_combined_lut(cfg, pts):
 def _far_target_key(cfg, graph, soma_stamp):
     """Digest of everything far_target.npz is computed from."""
     return _digest(
-        "far-target-2",
+        "far-target-3",
         graph.node_coords_zyx,
+        graph.node_skeleton_index,
         graph.edge_u,
         graph.edge_v,
         [cfg["resolution"], cfg["far_merge_distance"]],
@@ -427,21 +425,20 @@ def _far_run(cfg, graph=None, lut=None):
         graph = ERLGraph.from_npz(graph_path(cfg))
     if lut is None:
         lut = _load_combined_lut(cfg, graph.get_nodes_position(None))
-    candidates = np.unique(lut[lut != 0])
     soma_stamp = _file_stamp(cfg["soma_mask"])
     target_key = _far_target_key(cfg, graph, soma_stamp)
     # A changed setting, skeleton, soma or LUT must not reuse counts from an earlier
     # run in the same workflow_root.
     key = _digest(
-        "far-2",
+        "far-3",
         target_key,
-        candidates,
+        lut,
         [cfg["far_merge_distance"], cfg["seg_path_format"], cfg["dataset"]],
         [cfg["factor"], cfg["seg_oset"]],
     )
     return SimpleNamespace(
         graph=graph,
-        candidates=candidates,
+        lut=lut,
         soma_stamp=soma_stamp,
         target_key=target_key,
         key=key,
@@ -460,7 +457,7 @@ def _check_soma_unchanged(cfg, soma_stamp):
 
 
 def build_far_target(cfg, graph=None):
-    """Write far_target.npz: gt skeleton points plus selected soma surfaces (physical)."""
+    """Write far_target.npz: ``skeleton_target_arrays`` of the gt graph."""
     cfg = normalize_config(cfg)
     if graph is None:
         graph = ERLGraph.from_npz(graph_path(cfg))
@@ -469,28 +466,29 @@ def build_far_target(cfg, graph=None):
 
 
 def _build_far_target(cfg, graph, soma_stamp):
-    """``(points, soma_ids)``, also written to far_target.npz."""
-    spacing = target_spacing(cfg["resolution"], cfg["far_merge_distance"])
-    points = densify_skeleton_points(graph, spacing, coord_resolution=cfg["resolution"])
-    soma_ids = np.zeros(0, dtype=np.int64)
-    soma_hits = np.zeros(0, dtype=np.int64)
+    """``skeleton_target_arrays``, also written to far_target.npz."""
     soma = _soma_mask(cfg)
-    if soma is not None:
-        try:
-            soma_ids, soma_hits = soma.select_from_nodes(
-                skeleton_voxel_samples(graph), min_hits=cfg["soma_min_hits"]
-            )
-            surface = soma.surface_points(cfg["resolution"], spacing=soma_spacing(spacing))
-        finally:
+    try:
+        arrays = skeleton_target_arrays(
+            graph,
+            cfg["resolution"],
+            cfg["far_merge_distance"],
+            coord_resolution=cfg["resolution"],
+            soma=soma,
+            soma_min_hits=cfg["soma_min_hits"],
+        )
+    finally:
+        if soma is not None:
             soma.close()
+    if soma is not None:
+        soma_ids, soma_hits = arrays["soma_ids"], arrays["soma_hits"]
         _check_soma_unchanged(cfg, soma_stamp)
         print(
             f"soma: {len(soma_ids)} instances hit by the gt skeleton "
             f"(>= {cfg['soma_min_hits']} voxel samples): "
             f"{dict(zip(soma_ids.tolist(), soma_hits.tolist()))}; "
-            f"{len(surface)} surface points"
+            f"{len(arrays['surface'])} surface points"
         )
-        points = np.vstack([points, surface])
 
         def write_ids(tmp):
             with open(tmp, "w") as handle:
@@ -504,14 +502,12 @@ def _build_far_target(cfg, graph, soma_stamp):
         path,
         lambda tmp: np.savez(
             tmp,
-            points=points,
-            soma_ids=soma_ids,
-            soma_hits=soma_hits,
+            **arrays,
             key=_far_target_key(cfg, graph, soma_stamp),
         ),
     )
-    print(f"wrote far target: {path} ({len(points)} points)")
-    return points, soma_ids
+    print(f"wrote far target: {path} ({len(arrays['points'])} skeleton points)")
+    return arrays
 
 
 def _load_far_target(cfg, run):
@@ -519,33 +515,31 @@ def _load_far_target(cfg, run):
     if os.path.exists(path):
         with np.load(path) as target:
             if "key" in target and str(target["key"]) == run.target_key:
-                return target["points"], target["soma_ids"]
+                return dict(target)
         print(f"far target is out of date, rebuilding: {path}")
     return _build_far_target(cfg, run.graph, run.soma_stamp)
 
 
 def _far_inputs(cfg, run):
-    """Skeleton distance index and soma mask, cached per process."""
+    """``SkeletonTargets`` and the soma mask they read, cached per process."""
     if run.key not in _FAR_CACHE:
-        points, soma_ids = _load_far_target(cfg, run)
+        arrays = _load_far_target(cfg, run)
         # One process per core: a pool worker must not start threads of its own.
         workers = 1 if multiprocessing.parent_process() is not None else -1
-        spacing = target_spacing(cfg["resolution"], cfg["far_merge_distance"])
-        if cfg["soma_mask"] != "":
-            spacing = soma_spacing(spacing)
         for _, soma in _FAR_CACHE.values():
             if soma is not None:
                 soma.close()
         _FAR_CACHE.clear()
-        _FAR_CACHE[run.key] = (
-            SkeletonDistance(points, workers=workers, spacing=spacing),
-            _soma_mask(cfg, ids=soma_ids),
+        soma = _soma_mask(cfg)
+        targets = SkeletonTargets(
+            arrays, run.graph.node_skeleton_index, run.lut, soma=soma, workers=workers
         )
-    return _FAR_CACHE[run.key]
+        _FAR_CACHE[run.key] = targets, soma
+    return _FAR_CACHE[run.key][0]
 
 
 def run_far_chunk(config, chunk_index=None, chunk_key=None, run=None):
-    """Count far-from-gt voxels per candidate segment in one segmentation chunk.
+    """Count far voxels per (skeleton, segment) pair in one segmentation chunk.
 
     Every chunk is read, including chunks without skeleton nodes: a segment that
     touches a skeleton elsewhere can run into any chunk. An existing output is kept
@@ -557,25 +551,23 @@ def run_far_chunk(config, chunk_index=None, chunk_key=None, run=None):
     output_path = partial_far_path(cfg, chunk_key)
     if read_h5_key(output_path) == run.key:
         return output_path
-    skeleton, soma = _far_inputs(cfg, run)
+    targets = _far_inputs(cfg, run)
     seg_path = cfg["seg_path_format"] % tuple(chunk_key)
     print(f"computing far counts: {output_path}")
     seg = read_vol(seg_path, cfg["dataset"])
-    ids, counts = far_segment_counts(
+    far = skeleton_far_counts(
         seg,
         cfg["resolution"],
         cfg["far_merge_distance"],
-        skeleton,
-        candidate_ids=run.candidates,
+        targets,
         offset_zyx=np.array(chunk_key) * np.array(cfg["factor"]),
         seg_oset=cfg["seg_oset"],
-        soma=soma,
     )
     _check_soma_unchanged(cfg, run.soma_stamp)
     write_atomic(
-        output_path, lambda path: write_segment_counts(path, ids, counts, key=run.key)
+        output_path, lambda path: write_skeleton_counts(path, *far, key=run.key)
     )
-    print(f"chunk {chunk_index} key={chunk_key} far segments={len(ids)} output={output_path}")
+    print(f"chunk {chunk_index} key={chunk_key} far pairs={len(far[0])} output={output_path}")
     return output_path
 
 
@@ -867,14 +859,14 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
                         "far counts incomplete; run --far first", missing, total
                     )
                 )
-            far_counts = accumulate_segment_counts(
-                read_segment_counts(partial_far_path(cfg, key), key=run.key)
+            far_counts = accumulate_skeleton_counts(
+                read_skeleton_counts(partial_far_path(cfg, key), key=run.key)
                 for key in build_chunk_list(cfg)
             )
             n_far = int(np.count_nonzero(far_counts[1] > cfg["merge_threshold"]))
             print(
                 f"far_merge_distance={cfg['far_merge_distance']}: "
-                f"{n_far} segments with > {cfg['merge_threshold']} far voxels"
+                f"{n_far} (skeleton, segment) pairs with > {cfg['merge_threshold']} far voxels"
             )
         score = score_graph_with_lut(
             graph,
