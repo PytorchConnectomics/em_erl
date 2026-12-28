@@ -669,3 +669,94 @@ def test_chunk_reaching_past_the_soma_mask(offset):
                 seg, (1, 1, 1), 5.0, skeleton, offset_zyx=offset, soma=soma, block_size=block
             )
             assert counts.tolist() == [far.sum()]
+
+
+def _parallel_case():
+    """Two GT neurites 40 apart. Segment 1 follows skeleton 0, then a branch no GT
+    annotates runs beside skeleton 1, whose own segment is 2."""
+    a = _line_graph((0, 0, 0), (0, 0, 29), 30)["0"]
+    b = _line_graph((0, 40, 0), (0, 40, 29), 30)["0"]
+    graph = skel_to_erlgraph({"0": a, "1": b})
+    seg = np.zeros((1, 44, 30), dtype=np.uint64)
+    seg[0, 0, :] = 1
+    seg[0, 40, :] = 2
+    seg[0, 38, :] = 1  # 38 from skeleton 0, 2 from skeleton 1
+    lut = np.repeat(np.array([1, 2], dtype=np.uint64), 30)
+    return graph, seg, lut
+
+
+def _far_per_skeleton(graph, seg, lut, distance, mask=None, scale=(1, 1, 1), chunks=1, **kwargs):
+    from em_erl.far import SkeletonTargets, SomaMask, skeleton_far_counts_volume
+    from em_erl.far import skeleton_target_arrays
+
+    soma = None if mask is None else SomaMask(mask, scale)
+    arrays = skeleton_target_arrays(graph, (1, 1, 1), distance, soma=soma, **kwargs)
+    targets = SkeletonTargets(arrays, graph.node_skeleton_index, lut, soma=soma)
+    return skeleton_far_counts_volume(seg, (1, 1, 1), distance, targets, chunk_num=chunks)
+
+
+def test_merge_beside_another_gt_skeleton_is_far():
+    graph, seg, lut = _parallel_case()
+    far = _far_per_skeleton(graph, seg, lut, 5.0)
+    assert [x.tolist() for x in far] == [[1], [30], [0]]
+    score = compute_erl_score(graph, lut, None, 0, far_segment_counts=far, verbose=True)
+    np.testing.assert_allclose(score.skeleton_erl, [0, 29])
+    assert score.skeleton_score[0].merged_far.tolist() == [1]
+    assert len(score.skeleton_score[1].merged_far) == 0
+
+
+def test_another_skeletons_soma_does_not_hide_a_merge():
+    graph, seg, lut = _parallel_case()
+    mask = np.zeros(seg.shape, dtype=np.uint16)
+    mask[0, 36:44, :] = 7  # the cell body of skeleton 1
+    mask[0, :3, :] = 6  # the cell body of skeleton 0, wider than the cut
+    seg[0, :3, :] = 1
+    far = _far_per_skeleton(graph, seg, lut, 1.0, mask=mask, soma_min_hits=5)
+    assert [x.tolist() for x in far] == [[1], [30], [0]]
+
+
+def test_far_is_judged_per_skeleton_and_segment():
+    """Both skeletons lie on segment 1, but it is far from skeleton 0 only."""
+    graph, _, _ = _parallel_case()
+    lut = np.ones(60, dtype=np.uint64)
+    lut[33:] = 2  # skeleton 1 grazes segment 1 with 3 nodes, below merge_threshold
+    far = (np.array([1], np.uint64), np.array([99]), np.array([1]))
+    np.testing.assert_allclose(
+        compute_erl_score(graph, lut, None, 5, far_segment_counts=far).skeleton_erl,
+        compute_erl_score(graph, lut, None, 5).skeleton_erl,
+    )
+    far = (far[0], far[1], np.array([0]))
+    assert compute_erl_score(graph, lut, None, 5, far_segment_counts=far).skeleton_erl[0] == 0
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_per_skeleton_counts_match_brute_force(seed):
+    """Every (skeleton, segment) pair against its own polyline and its own soma, in slabs."""
+    rng = np.random.default_rng(seed)
+    seg = rng.integers(0, 5, size=(5, 6, 7)).astype(np.uint64).repeat(4, 0).repeat(6, 1).repeat(5, 2)
+    ends = rng.integers(0, seg.shape, size=(3, 2, 3))
+    graph = skel_to_erlgraph({str(i): _line_graph(a, b, 9)["0"] for i, (a, b) in enumerate(ends)})
+    lut = seg[tuple(graph.get_nodes_position().T)]
+    # Touching instances: each one's surface must be sampled at the contact too.
+    mask = rng.integers(0, 4, size=(5, 6, 7)).astype(np.uint16)
+    scale, distance = (4, 6, 5), 6.0
+    far = _far_per_skeleton(
+        graph, seg, lut, distance, mask=mask, scale=scale, soma_min_hits=2, chunks=3
+    )
+    full = np.kron(mask, np.ones(scale, dtype=np.uint16))
+    expected = []
+    for k in range(3):
+        one = skel_to_erlgraph({"0": _line_graph(*ends[k], 9)["0"]})
+        from em_erl.far import skeleton_voxel_samples
+
+        hit, num = np.unique(full[tuple(skeleton_voxel_samples(one).T)], return_counts=True)
+        body = np.argwhere(np.isin(full, hit[(num >= 2) & (hit > 0)]))
+        for s in np.unique(lut[graph.node_skeleton_index == k]):
+            vox = np.argwhere(seg == s).astype(float)
+            count = int((_exact_distance(vox, one, (1, 1, 1), body) > distance).sum())
+            if s and count:
+                expected.append((int(s), count, k))
+    got = list(zip(*[x.tolist() for x in far]))
+    assert len(expected) > 0
+    # The cut may move outward by distance / 3000, which no voxel distance here falls in.
+    assert sorted(got) == sorted(expected)
