@@ -13,10 +13,10 @@ from em_erl.eval import (
 )
 from em_erl.erl import ERLGraph
 from em_erl.far import (
+    SkeletonTargets,
     SomaMask,
-    build_gt_target,
-    far_segment_counts_volume,
-    skeleton_voxel_samples,
+    skeleton_far_counts_volume,
+    skeleton_target_arrays,
 )
 
 
@@ -76,32 +76,33 @@ def run_volume_eval(
     if far_merge_distance > 0:
         # gt graph coordinates are physical, in the same unit as gt_resolution
         print(f"Count segment voxels farther than {far_merge_distance} from the gt skeletons")
-        soma = None
-        if soma_mask_path != "":
-            soma = SomaMask(soma_mask_path, scale=soma_scale)
-            samples = skeleton_voxel_samples(gt_graph, coord_resolution=gt_resolution)
-            if gt_zrange != "":
-                samples = samples[(samples[:, 0] >= z_start) & (samples[:, 0] <= z_end)]
-            ids, hits = soma.select_from_nodes(samples, min_hits=soma_min_hits)
-            print(
-                f"cell bodies hit by the gt skeleton (>= {soma_min_hits} voxel samples): "
-                f"{len(ids)} {dict(zip(ids.tolist(), hits.tolist()))}"
-            )
-        skeleton = build_gt_target(
-            gt_graph, gt_resolution, soma=soma, distance=far_merge_distance
+        soma = None if soma_mask_path == "" else SomaMask(soma_mask_path, scale=soma_scale)
+        arrays = skeleton_target_arrays(
+            gt_graph,
+            gt_resolution,
+            far_merge_distance,
+            soma=soma,
+            soma_min_hits=soma_min_hits,
+            soma_zrange=mask_zrange,
         )
-        far_counts = far_segment_counts_volume(
+        if soma is not None:
+            print(
+                f"cell bodies hit by a gt skeleton (>= {soma_min_hits} voxel samples): "
+                f"{len(soma.ids)} {dict(zip(arrays['soma_ids'].tolist(), arrays['soma_hits'].tolist()))}"
+            )
+        targets = SkeletonTargets(
+            arrays, gt_graph.node_skeleton_index, node_segment_lut, soma=soma
+        )
+        far_counts = skeleton_far_counts_volume(
             pred_seg,
             gt_resolution,
             far_merge_distance,
-            skeleton,
-            candidate_ids=np.unique(node_segment_lut),
+            targets,
             chunk_num=chunk_num,
             zrange=mask_zrange,
-            soma=soma,
         )
         n_far = int(np.count_nonzero(far_counts[1] > merge_threshold))
-        print(f"segments with > {merge_threshold} far voxels: {n_far}")
+        print(f"(skeleton, segment) pairs with > {merge_threshold} far voxels: {n_far}")
 
     print("Compute erl")
     score = compute_erl_score(
@@ -172,7 +173,7 @@ def parse_args():
         type=float,
         help=(
             "count a segment as a false merge when more than merge-threshold of its "
-            "voxels are farther than this distance from every gt skeleton; same "
+            "voxels are farther than this distance from the gt skeleton it is scored for; same "
             "physical unit as --gt-resolution (e.g., 3000 for 3um in nm). 0 disables"
         ),
         default=0,

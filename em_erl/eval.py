@@ -403,9 +403,10 @@ def compute_erl_score(
     1. a segment overlapping two or more GT skeletons by >= ``merge_threshold`` nodes;
     2. ``mask_segment_id``: segment ids of voxels inside a no-merge mask; a segment
        with > ``merge_threshold`` such voxels is a false merge;
-    3. ``far_segment_counts``: ``(ids, counts)`` of voxels farther than a distance
-       from every GT skeleton (``em_erl.far``); a segment with > ``merge_threshold``
-       such voxels is a false merge.
+    3. ``far_segment_counts``: ``(ids, counts, skeletons)`` of segment voxels farther
+       than a distance from that skeleton (``em_erl.far.skeleton_far_counts``); with
+       > ``merge_threshold`` such voxels the segment is a false merge for it. With
+       ``(ids, counts)`` it is one for every skeleton.
 
     For 1, every GT skeleton touching the segment loses its edges on it. For 2 and
     3, only a GT skeleton overlapping the segment by >= ``merge_threshold`` nodes
@@ -452,13 +453,18 @@ def compute_erl_score(
     merged_far = None
     merged_far_skeletons = np.zeros(0, dtype=int)
     if far_segment_counts is not None:
-        far_id, far_count = far_segment_counts
+        far_id, far_count, *far_skel = far_segment_counts
         far_id = as_ids(far_id)
         far_count = np.asarray(far_count)
-        if far_id.shape != far_count.shape:
-            raise ValueError("far_segment_counts ids and counts must have the same shape")
-        merged_far = far_id[(far_count > merge_threshold) & (far_id != 0)]
+        if any(far_id.shape != np.shape(x) for x in (far_count, *far_skel)):
+            raise ValueError("far_segment_counts arrays must have the same shape")
+        is_far = (far_count > merge_threshold) & (far_id != 0)
+        merged_far = np.unique(far_id[is_far])
         on_far = big_pair_mask & isin_ids(pair_seg, merged_far)
+        if far_skel:
+            for k in np.unique(pair_skel[on_far]):
+                pairs = on_far & (pair_skel == k)
+                on_far[pairs] = isin_ids(pair_seg[pairs], far_id[is_far & (far_skel[0] == k)])
         merged_far_skeletons = np.unique(pair_skel[on_far]).astype(int)
         pair_is_merged |= on_far
 
@@ -531,14 +537,10 @@ def compute_erl_score(
 
         erl_score.merged_far = merged_far
         if merged_far is not None and len(merged_far_skeletons) > 0:
-            merged_far_lookup = set(np.asarray(merged_far).tolist())
             for skel in merged_far_skeletons:
-                mask = big_pair_skel == skel
-                segs = big_pair_seg[mask]
-                counts = big_pair_count[mask]
-                keep = np.array([s in merged_far_lookup for s in segs], dtype=bool)
-                erl_score.skeleton_score[skel].merged_far = segs[keep]
-                erl_score.skeleton_score[skel].merged_far_num = counts[keep].astype(int).tolist()
+                mask = on_far & (pair_skel == skel)
+                erl_score.skeleton_score[skel].merged_far = pair_seg[mask]
+                erl_score.skeleton_score[skel].merged_far_num = pair_count[mask].tolist()
 
         if edge_skel.size > 0:
             # Omitted: either endpoint is segment 0

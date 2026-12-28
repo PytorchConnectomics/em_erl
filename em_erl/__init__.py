@@ -29,9 +29,13 @@ from .io import (
 from .sampling import sample_cloudvolume_lut
 from .far import (
     SkeletonDistance,
+    SkeletonTargets,
     densify_skeleton_points,
     far_segment_counts,
     far_segment_counts_volume,
+    skeleton_far_counts,
+    skeleton_far_counts_volume,
+    skeleton_target_arrays,
 )
 from .skel import vol_to_skel, cable_length, skel_to_length
 
@@ -47,5 +51,7 @@ __all__ = [
     "sample_cloudvolume_lut",
     "SkeletonDistance", "densify_skeleton_points",
     "far_segment_counts", "far_segment_counts_volume",
+    "SkeletonTargets", "skeleton_target_arrays",
+    "skeleton_far_counts", "skeleton_far_counts_volume",
     "vol_to_skel", "cable_length", "skel_to_length",
 ]
