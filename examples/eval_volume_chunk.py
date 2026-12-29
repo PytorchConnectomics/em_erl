@@ -37,6 +37,7 @@ from em_erl.far import (
     SkeletonTargets,
     SomaMask,
     accumulate_skeleton_counts,
+    far_volume_threshold,
     read_skeleton_counts,
     skeleton_far_counts,
     skeleton_target_arrays,
@@ -144,6 +145,14 @@ def normalize_config(config):
         raise ValueError(f"resolution must have 3 zyx entries, got {cfg['resolution']!r}")
     if cfg["far_merge_distance"] > 0 and cfg["resolution"] is None:
         raise ValueError("far_merge_distance needs resolution (zyx voxel size, same unit)")
+    # far volume (cubed unit of resolution) above which a pair is a false merge;
+    # unset: merge_threshold voxels. Used by --score only, so changing it keeps the far files.
+    volume = cfg.get("far_merge_volume")
+    cfg["far_merge_volume"] = None if volume in (None, "") else float(volume)
+    if cfg["far_merge_volume"] is not None:
+        if cfg["far_merge_distance"] <= 0:
+            raise ValueError("far_merge_volume needs far_merge_distance > 0")
+        far_volume_threshold(cfg["far_merge_volume"], cfg["resolution"])  # refuse a bad value now
     # optional cell-body instance mask joining the gt target for the far test
     cfg["soma_mask"] = cfg.get("soma_mask", "") or ""
     cfg["soma_dataset"] = cfg.get("soma_dataset", None) or None
@@ -850,6 +859,9 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
         if lut is None:
             lut = _load_combined_lut(cfg, pts)
         far_counts = None
+        far_merge_threshold = cfg["merge_threshold"]
+        if cfg["far_merge_volume"] is not None:
+            far_merge_threshold = far_volume_threshold(cfg["far_merge_volume"], cfg["resolution"])
         if cfg["far_merge_distance"] > 0:
             run = _far_run(cfg, graph, lut)
             missing = _missing_chunks(cfg, stage="far", key=run.key)
@@ -863,10 +875,10 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
                 read_skeleton_counts(partial_far_path(cfg, key), key=run.key)
                 for key in build_chunk_list(cfg)
             )
-            n_far = int(np.count_nonzero(far_counts[1] > cfg["merge_threshold"]))
+            n_far = int(np.count_nonzero(far_counts[1] > far_merge_threshold))
             print(
                 f"far_merge_distance={cfg['far_merge_distance']}: "
-                f"{n_far} (skeleton, segment) pairs with > {cfg['merge_threshold']} far voxels"
+                f"{n_far} (skeleton, segment) pairs with > {far_merge_threshold:g} far voxels"
             )
         score = score_graph_with_lut(
             graph,
@@ -875,6 +887,7 @@ def reduce_and_score(config, do_reduce=True, do_score=False):
             output_path=cfg["output_path"],
             lut_source=combined_lut_path(cfg),
             far_segment_counts=far_counts,
+            far_merge_threshold=far_merge_threshold,
         )
     return lut, score
 

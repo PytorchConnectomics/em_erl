@@ -14,6 +14,7 @@ from em_erl.far import (
     densify_skeleton_points,
     far_segment_counts,
     far_segment_counts_volume,
+    far_volume_threshold,
 )
 from em_erl.erl import skel_to_erlgraph
 
@@ -158,6 +159,58 @@ def test_far_merge_zeroes_the_skeleton_and_respects_merge_threshold():
     # merge_threshold nodes (20 here) is not blamed.
     below = compute_erl_score(graph, lut, None, 21, far_segment_counts=far)
     assert below.skeleton_erl[0] == pytest.approx(graph.skeleton_len[0])
+
+
+def test_far_merge_threshold_is_separate_from_the_node_overlap():
+    graph, seg, lut = _two_segment_case()
+    full = pytest.approx(graph.skeleton_len[0])
+    far = (np.array([1], dtype=np.uint64), np.array([100]))
+
+    def erl(merge_threshold, far_merge_threshold=None):
+        return compute_erl_score(
+            graph,
+            lut,
+            None,
+            merge_threshold,
+            far_segment_counts=far,
+            far_merge_threshold=far_merge_threshold,
+        ).skeleton_erl[0]
+
+    assert erl(20) == 0.0  # default: merge_threshold judges the far voxels too
+    assert erl(20, 99) == 0.0
+    assert erl(20, 100) == full  # exclusive, like merge_threshold
+    assert erl(20, 0) == 0.0  # 0 is a threshold, not "unset"
+    assert erl(21, 0) == full  # node overlap still follows merge_threshold
+
+
+def test_far_volume_threshold_counts_whole_voxels_exactly():
+    assert far_volume_threshold(1e11, (20, 18, 18)) == pytest.approx(1e11 / 6480)
+    assert far_volume_threshold(0, (20, 9, 9)) == 0
+    # 0.3 / 0.1 is 2.9999999999999996 in floating point: 3 voxels must not exceed it.
+    assert far_volume_threshold(0.3, (0.1, 1, 1)) == 3
+    for bad in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="far merge volume"):
+            far_volume_threshold(bad, (1, 1, 1))
+
+
+def test_eval_volume_applies_the_far_volume(tmp_path):
+    from em_erl.io import write_h5
+    from examples.eval_volume import run_volume_eval
+
+    graph, seg, _ = _two_segment_case()
+    write_h5(str(tmp_path / "seg.h5"), seg)
+    graph.save_npz(str(tmp_path / "gt.npz"))
+
+    def erl(**kwargs):
+        paths = str(tmp_path / "seg.h5"), str(tmp_path / "gt.npz")
+        return run_volume_eval(*paths, (1, 1, 1), merge_threshold=20, **kwargs).skeleton_erl[0]
+
+    # 100 far voxels of volume 1
+    assert erl(far_merge_distance=3) == 0.0
+    assert erl(far_merge_distance=3, far_merge_volume=99) == 0.0
+    assert erl(far_merge_distance=3, far_merge_volume=100) == pytest.approx(graph.skeleton_len[0])
+    with pytest.raises(ValueError, match="far_merge_distance"):
+        erl(far_merge_volume=100)
 
 
 def test_far_segments_only_affect_skeletons_on_them():
