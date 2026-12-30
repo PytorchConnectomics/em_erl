@@ -15,6 +15,7 @@ from em_erl.erl import ERLGraph
 from em_erl.far import (
     SkeletonTargets,
     SomaMask,
+    far_volume_threshold,
     skeleton_far_counts_volume,
     skeleton_target_arrays,
 )
@@ -35,7 +36,13 @@ def run_volume_eval(
     soma_mask_path="",
     soma_scale=(1, 1, 1),
     soma_min_hits=100,
+    far_merge_volume=None,
 ):
+    far_merge_threshold = merge_threshold
+    if far_merge_volume is not None:
+        if far_merge_distance <= 0:
+            raise ValueError("far_merge_volume needs far_merge_distance > 0")
+        far_merge_threshold = far_volume_threshold(far_merge_volume, gt_resolution)
     print("Load data")
     if num_workers > 1:
         pred_seg = pred_path
@@ -101,8 +108,8 @@ def run_volume_eval(
             chunk_num=chunk_num,
             zrange=mask_zrange,
         )
-        n_far = int(np.count_nonzero(far_counts[1] > merge_threshold))
-        print(f"(skeleton, segment) pairs with > {merge_threshold} far voxels: {n_far}")
+        n_far = int(np.count_nonzero(far_counts[1] > far_merge_threshold))
+        print(f"(skeleton, segment) pairs with > {far_merge_threshold:g} far voxels: {n_far}")
 
     print("Compute erl")
     score = compute_erl_score(
@@ -112,6 +119,7 @@ def run_volume_eval(
         merge_threshold=merge_threshold,
         verbose=verbose,
         far_segment_counts=far_counts,
+        far_merge_threshold=far_merge_threshold,
     )
     score.compute_erl(erl_intervals)
     score.print_erl()
@@ -177,6 +185,16 @@ def parse_args():
             "physical unit as --gt-resolution (e.g., 3000 for 3um in nm). 0 disables"
         ),
         default=0,
+    )
+    parser.add_argument(
+        "--far-merge-volume",
+        type=float,
+        help=(
+            "far volume above which --far-merge-distance counts a false merge, in the cubed "
+            "unit of --gt-resolution (e.g., 1e11 for 100um^3 in nm^3). It replaces "
+            "merge-threshold for the far voxels only. Default: merge-threshold voxels"
+        ),
+        default=None,
     )
     parser.add_argument(
         "--soma-mask",
@@ -268,6 +286,7 @@ def main():
         args.soma_mask,
         args.soma_scale,
         args.soma_min_hits,
+        args.far_merge_volume,
     )
     if args.output_path != "":
         write_pkl(args.output_path, erl_score)

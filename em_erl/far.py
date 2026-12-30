@@ -10,7 +10,8 @@ Distance is measured per (skeleton, segment) pair, to that skeleton alone
 (``SkeletonTargets``, ``skeleton_far_counts``). Distance to the nearest of all GT
 skeletons would hide every merge that runs near a different one. The counts feed
 ``compute_erl_score(far_segment_counts=...)``: a skeleton loses its edges on a
-segment with more than ``merge_threshold`` voxels far from it, if it overlaps the
+segment with more than ``far_merge_threshold`` voxels far from it (default
+``merge_threshold``; ``far_volume_threshold`` gives it for a volume), if it overlaps the
 segment by at least ``merge_threshold`` nodes.
 
 Cell bodies: a soma is wider than the distance cut, so its voxels would count as
@@ -43,6 +44,20 @@ from .io import read_h5, read_h5_key, write_h5
 
 _NEAR, _FAR, _MIXED = 0, 1, 2
 _SOMA_COARSER = 2.5  # soma spacing / skeleton spacing
+
+
+def far_volume_threshold(volume, resolution):
+    """Voxel count equal to ``volume``, in the cubed unit of ``resolution`` (nm -> nm^3).
+
+    A segment is a far merge with more voxels than this. A whole number of voxels comes
+    back exact, so rounding cannot flag a segment of exactly ``volume``.
+    """
+    volume = float(volume)
+    if not (np.isfinite(volume) and volume >= 0):
+        raise ValueError(f"far merge volume must be finite and >= 0, got {volume}")
+    count = volume / float(np.prod(np.asarray(resolution, dtype=np.float64)))
+    whole = round(count)
+    return float(whole) if np.isclose(count, whole, rtol=1e-12, atol=1e-9) else count
 
 
 def target_spacing(resolution, distance=None):

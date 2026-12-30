@@ -363,6 +363,40 @@ def test_changed_settings_never_reuse_far_results(tmp_path):
     assert len(_score_far(near)[0]) == 0
 
 
+def test_far_volume_rescores_without_counting_again(tmp_path):
+    base, volume = _make_chunk_fixture(tmp_path)
+    _use_coherent_segments(base, volume)
+
+    def config(*overrides):
+        return vec.build_config(
+            config_data={"eval_volume_chunk": base},
+            overrides=["resolution=10,4,4", "merge_threshold=1", *overrides],
+        )
+
+    plain = config("far_merge_distance=10")
+    vec.init_workflow(plain)
+    vec.run_chunks_local(plain, num_workers=1)
+    vec.reduce_and_score(plain, do_reduce=True)
+    counts = _score_far(plain)
+    largest = int(counts[1].max()) * 160  # voxel volume 10 * 4 * 4
+
+    def erl(cfg):  # raises if a far file does not match the config
+        return vec.reduce_and_score(cfg, do_reduce=False, do_score=True)[1].skeleton_erl[0]
+
+    lut = vec.read_vol(vec.combined_lut_path(plain))
+    graph = vec.ERLGraph.from_npz(vec.graph_path(plain))
+    without_far = score_graph_with_lut(graph, lut, merge_threshold=1).skeleton_erl[0]
+    assert erl(plain) < without_far
+    assert erl(config("far_merge_distance=10", f"far_merge_volume={largest}")) == without_far
+    assert erl(config("far_merge_distance=10", f"far_merge_volume={largest - 1}")) < without_far
+    assert erl(config("far_merge_distance=10", "far_merge_volume=0")) == erl(plain)
+
+    with pytest.raises(ValueError, match="far_merge_volume needs far_merge_distance"):
+        config("far_merge_volume=100")
+    with pytest.raises(ValueError, match="far merge volume"):
+        config("far_merge_distance=10", "far_merge_volume=-1")
+
+
 def test_64_bit_ids_survive_the_chunked_workflow(tmp_path):
     cfg, volume = _make_chunk_fixture(tmp_path)
     volume = _use_coherent_segments(cfg, volume, shift=2**60)

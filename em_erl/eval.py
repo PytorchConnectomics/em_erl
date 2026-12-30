@@ -395,18 +395,20 @@ def compute_erl_score(
     merge_threshold,
     verbose=False,
     far_segment_counts=None,
+    far_merge_threshold=None,
 ):
     """Score ERL from a node-to-segment LUT.
 
-    False merges come from three sources, all judged with ``merge_threshold``:
+    False merges come from three sources, judged with ``merge_threshold``:
 
     1. a segment overlapping two or more GT skeletons by >= ``merge_threshold`` nodes;
     2. ``mask_segment_id``: segment ids of voxels inside a no-merge mask; a segment
        with > ``merge_threshold`` such voxels is a false merge;
     3. ``far_segment_counts``: ``(ids, counts, skeletons)`` of segment voxels farther
        than a distance from that skeleton (``em_erl.far.skeleton_far_counts``); with
-       > ``merge_threshold`` such voxels the segment is a false merge for it. With
-       ``(ids, counts)`` it is one for every skeleton.
+       > ``far_merge_threshold`` such voxels (default ``merge_threshold``) the segment
+       is a false merge for it. With ``(ids, counts)`` it is one for every skeleton.
+       ``em_erl.far.far_volume_threshold`` converts a physical volume to voxels.
 
     For 1, every GT skeleton touching the segment loses its edges on it. For 2 and
     3, only a GT skeleton overlapping the segment by >= ``merge_threshold`` nodes
@@ -458,7 +460,9 @@ def compute_erl_score(
         far_count = np.asarray(far_count)
         if any(far_id.shape != np.shape(x) for x in (far_count, *far_skel)):
             raise ValueError("far_segment_counts arrays must have the same shape")
-        is_far = (far_count > merge_threshold) & (far_id != 0)
+        if far_merge_threshold is None:
+            far_merge_threshold = merge_threshold
+        is_far = (far_count > far_merge_threshold) & (far_id != 0)
         merged_far = np.unique(far_id[is_far])
         on_far = big_pair_mask & isin_ids(pair_seg, merged_far)
         if far_skel:
@@ -607,6 +611,7 @@ def score_graph_with_lut(
     output_path="",
     lut_source="node_segment_lut",
     far_segment_counts=None,
+    far_merge_threshold=None,
 ):
     node_segment_lut = validate_node_segment_lut(
         node_segment_lut,
@@ -621,6 +626,7 @@ def score_graph_with_lut(
         None,
         merge_threshold,
         far_segment_counts=far_segment_counts,
+        far_merge_threshold=far_merge_threshold,
     )
     score.compute_erl()
     score.print_erl()
